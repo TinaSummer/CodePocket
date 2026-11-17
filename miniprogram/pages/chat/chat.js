@@ -393,6 +393,9 @@ Page({
         } else if (!isActive && this.data.thinking) {
           this.stopThinkingTimer()
           this.setData({ thinking: false })
+          // Turn finished — collapse all intermediate process blocks so the
+          // final reply reads clean; details stay one tap away.
+          this._collapseIntermediateBlocks()
         }
       }
     } catch (e) {
@@ -589,11 +592,8 @@ Page({
     wx.removeStorageSync(`draft_${this.data.sessionId}`)
     this.scrollToBottom()
 
-    // Build send text with optional persona prompt
-    const { getSelectedPersona, buildPersonaPrompt } = require('../../utils/personas')
-    const persona = getSelectedPersona()
-    const personaPrefix = buildPersonaPrompt(persona)
-    const sendText = personaPrefix ? `${personaPrefix}${text}` : text
+    // Build send text
+    const sendText = text
 
     try {
       let attachments = []
@@ -1157,6 +1157,32 @@ Page({
   },
 
   // ── Helpers ──
+
+  /**
+   * Collapse all intermediate process blocks (tool groups, tool calls,
+   * thinking) across every message. Called when an agent turn finishes so
+   * the conversation shows just the final reply; users can re-expand any
+   * block manually afterwards.
+   */
+  _collapseIntermediateBlocks() {
+    const updates = {}
+    this.data.messages.forEach((m, mi) => {
+      if (!m || !m.blocks) return
+      m.blocks.forEach((b, bi) => {
+        if (b.type === 'tool-group' && b.expanded) {
+          b.expanded = false
+          updates[`messages[${mi}].blocks[${bi}].expanded`] = false
+        } else if (b.type === 'tool-call' && b.expanded) {
+          b.expanded = false
+          updates[`messages[${mi}].blocks[${bi}].expanded`] = false
+        } else if (b.type === 'thinking' && !b.collapsed) {
+          b.collapsed = true
+          updates[`messages[${mi}].blocks[${bi}].collapsed`] = true
+        }
+      })
+    })
+    if (Object.keys(updates).length) this.setData(updates)
+  },
 
   _measureViewport() {
     wx.createSelectorQuery()

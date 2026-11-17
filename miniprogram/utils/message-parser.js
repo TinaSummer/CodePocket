@@ -32,6 +32,9 @@ function extractUserText(content) {
   return ''
 }
 
+// Legacy: the persona feature was removed, but historical messages sent
+// while it was active still carry the injected "[系统人设指令]..." prefix —
+// keep stripping it so old conversations render clean.
 function stripPersonaPrefix(text) {
   if (!text || typeof text !== 'string') return text
   return text.replace(/^\[系统人设指令\][\s\S]*?\n\n/, '')
@@ -414,7 +417,7 @@ function createParser() {
           } else {
             accumMsg.blocks = [{
               type: 'tool-group', tools: accumTools,
-              expanded: groupExpanded[groupIdx] !== undefined ? !!groupExpanded[groupIdx] : true,
+              expanded: groupExpanded[groupIdx] !== undefined ? !!groupExpanded[groupIdx] : false,
             }]
             groupIdx++
           }
@@ -431,7 +434,7 @@ function createParser() {
       } else {
         accumMsg.blocks = [{
           type: 'tool-group', tools: accumTools,
-          expanded: groupExpanded[groupIdx] !== undefined ? !!groupExpanded[groupIdx] : true,
+          expanded: groupExpanded[groupIdx] !== undefined ? !!groupExpanded[groupIdx] : false,
         }]
       }
       result.push(accumMsg)

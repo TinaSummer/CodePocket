@@ -1,5 +1,4 @@
 const relay = require('../../utils/relay')
-const { getAllPersonas, getSelectedPersona, setSelectedPersona, MBTI_TYPES, CUSTOM_PERSONAS } = require('../../utils/personas')
 const RELAY_HTTP = relay.getRelayUrl().replace(/\/ws$/, '').replace(/^wss/, 'https').replace(/^ws/, 'http')
 
 const PRESET_WALLPAPERS = [
@@ -20,11 +19,6 @@ Page({
     cardMode: false,
     showTroubleshoot: false,
     relayKey: '',
-    showPersonaPicker: false,
-    selectedPersonaId: '',
-    personaName: '',
-    customPersonas: [],
-    mbtiGroups: [],
     isAdmin: false,
     showKeyManager: false,
     keyList: [],
@@ -36,7 +30,6 @@ Page({
   onShow() {
     this.setData({ connected: relay.isConnected(), cardMode: wx.getStorageSync('chat_card_style') === '1' })
     this._loadWallpaperName()
-    this._loadPersona()
     this._checkAdmin()
     this._loadRelayUrlDisplay()
   },
@@ -148,14 +141,6 @@ Page({
     })
   },
 
-  _loadPersona() {
-    const persona = getSelectedPersona()
-    this.setData({
-      selectedPersonaId: persona ? persona.id : '',
-      personaName: persona ? persona.name : '',
-    })
-  },
-
   _loadWallpaperName() {
     try {
       const wp = wx.getStorageSync('chat_wallpaper')
@@ -247,41 +232,6 @@ Page({
         wx.showToast({ title: '壁纸已更换', icon: 'none' })
       },
     })
-  },
-
-  // ── Persona picker ──
-
-  onShowPersonaPicker() {
-    const groups = [
-      { group: 'analyst', label: '分析家', types: MBTI_TYPES.filter(t => t.group === 'analyst') },
-      { group: 'diplomat', label: '外交家', types: MBTI_TYPES.filter(t => t.group === 'diplomat') },
-      { group: 'sentinel', label: '守护者', types: MBTI_TYPES.filter(t => t.group === 'sentinel') },
-      { group: 'explorer', label: '探险家', types: MBTI_TYPES.filter(t => t.group === 'explorer') },
-    ]
-    this.setData({
-      showPersonaPicker: true,
-      customPersonas: CUSTOM_PERSONAS,
-      mbtiGroups: groups,
-    })
-  },
-
-  onHidePersonaPicker() {
-    this.setData({ showPersonaPicker: false })
-  },
-
-  onSelectPersona(e) {
-    const id = e.currentTarget.dataset.id
-    if (!id) {
-      setSelectedPersona('')
-      this.setData({ selectedPersonaId: '', personaName: '', showPersonaPicker: false })
-      wx.showToast({ title: '已恢复默认', icon: 'none' })
-      return
-    }
-    const persona = getAllPersonas().find(p => p.id === id)
-    if (!persona) return
-    setSelectedPersona(id)
-    this.setData({ selectedPersonaId: id, personaName: persona.name, showPersonaPicker: false })
-    wx.showToast({ title: `已切换为 ${persona.name}`, icon: 'none' })
   },
 
   // ── Key Management (admin only) ──

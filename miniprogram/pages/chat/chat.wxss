@@ -407,6 +407,15 @@
   margin-top: 8rpx;
 }
 
+/* Live running-tool line shown while the group is collapsed — fixed spot
+   that updates in place instead of stacking every completed step */
+.tool-group-live {
+  flex-direction: row;
+  align-items: center;
+  gap: 10rpx;
+  padding: 8rpx 12rpx 4rpx 44rpx;
+}
+
 .tool-group-item-header {
   display: flex;
   align-items: center;

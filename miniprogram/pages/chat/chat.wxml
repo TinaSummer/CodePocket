@@ -102,6 +102,21 @@
               <text class="tool-group-label">View Steps</text>
               <text class="tool-chevron {{block.expanded ? 'up' : 'down'}}"></text>
             </view>
+            <!-- Collapsed: show only the currently-running tool, updating in
+                 place at a fixed spot instead of stacking every step -->
+            <block wx:if="{{!block.expanded}}">
+              <view
+                wx:for="{{block.tools}}"
+                wx:for-item="tool"
+                wx:key="toolId"
+                wx:if="{{tool.state === 'running'}}"
+                class="tool-group-item tool-group-live"
+              >
+                <view class="tool-status-dot running"></view>
+                <text class="tool-name">{{tool.name}}</text>
+                <text wx:if="{{tool.paramSummary}}" class="tool-param-summary">{{tool.paramSummary}}</text>
+              </view>
+            </block>
             <view wx:if="{{block.expanded}}" class="tool-group-body">
               <view wx:for="{{block.tools}}" wx:for-item="tool" wx:for-index="toolIdx" wx:key="toolId" class="tool-group-item">
                 <view class="tool-group-item-header" bindtap="onToggleToolInGroup" data-msg-idx="{{index}}" data-block-idx="{{blockIdx}}" data-tool-idx="{{toolIdx}}">

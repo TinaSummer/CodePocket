@@ -48,7 +48,26 @@
            AGENT message
            ═══════════════════════════════════ -->
       <view wx:if="{{item.role === 'agent'}}" class="msg-blocks">
-        <view wx:for="{{item.blocks}}" wx:for-item="block" wx:for-index="blockIdx" wx:key="blockIdx">
+        <!-- Intermediate-process toggle: everything except the final text
+             block hides behind this row once the turn finishes -->
+        <view
+          wx:if="{{item.hasProcess && !(thinking && item.id === lastAgentId)}}"
+          class="proc-row"
+          catchtap="onToggleProcess"
+          data-msg-id="{{item.id}}"
+        >
+          <view class="proc-row-icon"></view>
+          <text class="proc-row-label">{{item.processOpen ? '收起中间过程' : '中间过程'}} · {{item.procCount}} 步</text>
+          <text class="tool-chevron {{item.processOpen ? 'up' : 'down'}}"></text>
+        </view>
+
+        <view
+          wx:for="{{item.blocks}}"
+          wx:for-item="block"
+          wx:for-index="blockIdx"
+          wx:key="blockIdx"
+          wx:if="{{!block._isProc || item.processOpen || (thinking && item.id === lastAgentId)}}"
+        >
 
           <!-- ── Text block: markdown rendering ── -->
           <view wx:if="{{block.type === 'text'}}" class="msg-text-block">

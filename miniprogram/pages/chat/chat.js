@@ -52,6 +52,7 @@ Page({
     sending: false,
     scrollToId: '',
     anchorScrollTop: 0, // only written when compensating a history prepend
+    lastAgentId: '', // live agent message id (streaming display)
     aborting: false,
     uploading: false,
     selectedImage: null, // { path, base64 }
@@ -291,6 +292,7 @@ Page({
       // preserving expanded state from current rendered messages
       const prevState = parser.captureExpandState(this.data.messages)
       const merged = parser.mergeToolCallMessages(messages, prevState)
+      this._applyProcessFlags(merged)
 
       // Detect queued messages (user messages with invokedAt === null)
       let queuedCount = 0
@@ -355,7 +357,7 @@ Page({
           this.setData({ remoteControlled, queuedCount })
         }
       } else if (changed || remoteControlled !== this.data.remoteControlled || queuedCount !== this.data.queuedCount) {
-        this.setData({ messages: merged, remoteControlled, queuedCount })
+        this.setData({ messages: merged, remoteControlled, queuedCount, lastAgentId: this._lastAgentId || '' })
         this._saveCache(merged)
       }
       if (this._isNearBottom) {
@@ -393,9 +395,9 @@ Page({
         } else if (!isActive && this.data.thinking) {
           this.stopThinkingTimer()
           this.setData({ thinking: false })
-          // Turn finished — collapse all intermediate process blocks so the
-          // final reply reads clean; details stay one tap away.
-          this._collapseIntermediateBlocks()
+          // Turn finished — intermediate blocks hide themselves via the
+          // render condition (!_isProc || processOpen || live); no data
+          // mutation needed here.
         }
       }
     } catch (e) {
@@ -457,8 +459,9 @@ Page({
       const currentParsed = this.data.messages.map(m => ({ ...m }))
       const finalMessages = [...merged, ...currentParsed]
       const prependedCount = merged.length
+      this._applyProcessFlags(finalMessages)
 
-      this.setData({ messages: finalMessages, loadingMore: false }, async () => {
+      this.setData({ messages: finalMessages, loadingMore: false, lastAgentId: this._lastAgentId || '' }, async () => {
         // The old first message now sits prependedCount slots down. Put the
         // viewport back on the same content: target scrollTop = rect delta
         // + current scrollTop (the rect delta alone is only valid if the
@@ -490,7 +493,8 @@ Page({
       if (cached && cached.messages && cached.messages.length > 0) {
         this._hasMoreMessages = cached.hasMore || false
         this._nextBeforeSeq = cached.nextBeforeSeq || null
-        this.setData({ messages: cached.messages })
+        this._applyProcessFlags(cached.messages)
+        this.setData({ messages: cached.messages, lastAgentId: this._lastAgentId || '' })
         this.scrollToBottom()
       }
     } catch {}
@@ -586,6 +590,7 @@ Page({
       thinking: true,
       aborting: false,
       thinkingSeconds: 0,
+      lastAgentId: '', // new turn: don't live-expand the previous turn's process
     })
     this._aborted = false
     this.startThinkingTimer()
@@ -1159,29 +1164,43 @@ Page({
   // ── Helpers ──
 
   /**
-   * Collapse all intermediate process blocks (tool groups, tool calls,
-   * thinking) across every message. Called when an agent turn finishes so
-   * the conversation shows just the final reply; users can re-expand any
-   * block manually afterwards.
+   * Flag intermediate process blocks on agent messages: everything except
+   * the LAST text block (the final answer) collapses behind a per-message
+   * "中间过程" toggle once the turn finishes. While a turn is live
+   * (thinking && this message is the last agent message) the intermediate
+   * blocks render inline so progress stays visible.
+   * Preserves user-opened toggles across reloads (keyed by message id).
    */
-  _collapseIntermediateBlocks() {
-    const updates = {}
-    this.data.messages.forEach((m, mi) => {
-      if (!m || !m.blocks) return
-      m.blocks.forEach((b, bi) => {
-        if (b.type === 'tool-group' && b.expanded) {
-          b.expanded = false
-          updates[`messages[${mi}].blocks[${bi}].expanded`] = false
-        } else if (b.type === 'tool-call' && b.expanded) {
-          b.expanded = false
-          updates[`messages[${mi}].blocks[${bi}].expanded`] = false
-        } else if (b.type === 'thinking' && !b.collapsed) {
-          b.collapsed = true
-          updates[`messages[${mi}].blocks[${bi}].collapsed`] = true
-        }
-      })
+  _applyProcessFlags(messages) {
+    const prevOpen = {}
+    ;(this.data.messages || []).forEach((m) => {
+      if (m && m.id) prevOpen[m.id] = !!m.processOpen
     })
-    if (Object.keys(updates).length) this.setData(updates)
+    let lastAgentId = ''
+    for (const msg of messages) {
+      if (!msg || !msg.blocks) continue
+      if (msg.role === 'agent') lastAgentId = msg.id
+      // The final text block = the one that stays visible
+      let lastTextIdx = -1
+      msg.blocks.forEach((b, i) => { if (b.type === 'text') lastTextIdx = i })
+      let procCount = 0
+      msg.blocks.forEach((b, i) => {
+        b._isProc = i !== lastTextIdx && b.type !== 'permission'
+        if (b._isProc) procCount++
+      })
+      msg.hasProcess = procCount > 0
+      msg.procCount = procCount
+      msg.processOpen = !!prevOpen[msg.id]
+    }
+    this._lastAgentId = lastAgentId
+    return messages
+  },
+
+  onToggleProcess(e) {
+    const id = e.currentTarget.dataset.msgId
+    const idx = this.data.messages.findIndex((m) => m.id === id)
+    if (idx < 0) return
+    this.setData({ [`messages[${idx}].processOpen`]: !this.data.messages[idx].processOpen })
   },
 
   _measureViewport() {

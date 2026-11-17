@@ -1164,11 +1164,15 @@ Page({
   // ── Helpers ──
 
   /**
-   * Flag intermediate process blocks on agent messages: everything except
-   * the LAST text block (the final answer) collapses behind a per-message
-   * "中间过程" toggle once the turn finishes. While a turn is live
-   * (thinking && this message is the last agent message) the intermediate
-   * blocks render inline so progress stays visible.
+   * Flag intermediate process on agent messages, per TURN (the run of
+   * agent messages between two user messages):
+   *  - every agent message EXCEPT the turn's last one collapses entirely
+   *    (its "last text" is just intermediate narration) → only the
+   *    "中间过程 · N 步" toggle row remains
+   *  - the turn's LAST message keeps its final text block visible; its
+   *    non-text process blocks (tools/thinking) hide behind the same toggle
+   *  - while a turn is live (thinking && last agent message) blocks render
+   *    inline so progress stays visible
    * Preserves user-opened toggles across reloads (keyed by message id).
    */
   _applyProcessFlags(messages) {
@@ -1177,15 +1181,26 @@ Page({
       if (m && m.id) prevOpen[m.id] = !!m.processOpen
     })
     let lastAgentId = ''
+    const turnLast = new Set() // ids of each turn's LAST agent message
+    let run = []
+    const flushRun = () => {
+      if (run.length) { turnLast.add(run[run.length - 1]); run = [] }
+    }
+    for (const msg of messages) {
+      if (!msg) continue
+      if (msg.role === 'user') flushRun()
+      else if (msg.role === 'agent') { run.push(msg.id); lastAgentId = msg.id }
+    }
+    flushRun()
+
     for (const msg of messages) {
       if (!msg || !msg.blocks) continue
-      if (msg.role === 'agent') lastAgentId = msg.id
-      // The final text block = the one that stays visible
+      const isTurnLast = msg.role === 'agent' && turnLast.has(msg.id)
       let lastTextIdx = -1
       msg.blocks.forEach((b, i) => { if (b.type === 'text') lastTextIdx = i })
       let procCount = 0
       msg.blocks.forEach((b, i) => {
-        b._isProc = i !== lastTextIdx && b.type !== 'permission'
+        b._isProc = (isTurnLast ? i !== lastTextIdx : true) && b.type !== 'permission'
         if (b._isProc) procCount++
       })
       msg.hasProcess = procCount > 0

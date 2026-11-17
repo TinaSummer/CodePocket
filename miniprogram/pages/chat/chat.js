@@ -422,6 +422,15 @@ Page({
     })
   },
 
+  // First non-hidden message index at/after `from` (hidden messages have
+  // no DOM node, so their #msg-N anchors don't exist).
+  _firstVisibleIdx(list, from) {
+    for (let i = Math.max(0, from); i < list.length; i++) {
+      if (!list[i] || !list[i]._hidden) return i
+    }
+    return -1
+  },
+
   async loadMoreMessages() {
     if (this._loadingMore || !this._hasMoreMessages || !this._nextBeforeSeq) return
     this._loadingMore = true
@@ -433,7 +442,8 @@ Page({
       // After prepending history, the same scrollTop would show completely
       // different (later) content — felt like the page scrolling itself.
       const hasCurrent = this.data.messages.length > 0
-      const prevFirstTop = hasCurrent ? await this._measureRectTop('#msg-0') : null
+      const prevVisibleIdx = hasCurrent ? this._firstVisibleIdx(this.data.messages, 0) : -1
+      const prevFirstTop = prevVisibleIdx >= 0 ? await this._measureRectTop(`#msg-${prevVisibleIdx}`) : null
 
       const data = await relay.getMessages(this.data.sessionId, { beforeSeq: this._nextBeforeSeq })
       const raw = data.messages || []
@@ -467,7 +477,9 @@ Page({
         // + current scrollTop (the rect delta alone is only valid if the
         // user didn't scroll while the fetch was in flight).
         if (prevFirstTop === null) return
-        const newFirstTop = await this._measureRectTop(`#msg-${prependedCount}`)
+        const newVisibleIdx = this._firstVisibleIdx(finalMessages, prevVisibleIdx + prependedCount)
+        if (newVisibleIdx < 0) return
+        const newFirstTop = await this._measureRectTop(`#msg-${newVisibleIdx}`)
         if (newFirstTop === null) return
         const shift = newFirstTop - prevFirstTop
         if (Math.abs(shift) > 2) {
@@ -1164,15 +1176,13 @@ Page({
   // ── Helpers ──
 
   /**
-   * Flag intermediate process on agent messages, per TURN (the run of
-   * agent messages between two user messages):
-   *  - every agent message EXCEPT the turn's last one collapses entirely
-   *    (its "last text" is just intermediate narration) → only the
-   *    "中间过程 · N 步" toggle row remains
-   *  - the turn's LAST message keeps its final text block visible; its
-   *    non-text process blocks (tools/thinking) hide behind the same toggle
-   *  - while a turn is live (thinking && last agent message) blocks render
-   *    inline so progress stays visible
+   * Collapse each TURN's process behind ONE toggle row. A turn = the run of
+   * agent messages between two user messages. Blocks of the turn's earlier
+   * messages (their text is just intermediate narration) are MOVED into the
+   * turn's last message, and the emptied messages hidden — so a 15-message
+   * turn shows one 「中间过程 · N 步」 row instead of 15. Expanding shows
+   * texts + tools in original chronological order.
+   * While a turn is live (thinking && lastAgentId) blocks render inline.
    * Preserves user-opened toggles across reloads (keyed by message id).
    */
   _applyProcessFlags(messages) {
@@ -1180,27 +1190,46 @@ Page({
     ;(this.data.messages || []).forEach((m) => {
       if (m && m.id) prevOpen[m.id] = !!m.processOpen
     })
+
     let lastAgentId = ''
-    const turnLast = new Set() // ids of each turn's LAST agent message
-    let run = []
+    let run = [] // agent messages of the current turn
     const flushRun = () => {
-      if (run.length) { turnLast.add(run[run.length - 1]); run = [] }
+      if (!run.length) { run = []; return }
+      const last = run[run.length - 1]
+      const moved = []
+      for (const m of run) {
+        m._hidden = false
+        if (m === last || !m.blocks) continue
+        const keep = []
+        for (const b of m.blocks) {
+          // permission cards stay interactive in their own message
+          if (b.type === 'permission') keep.push(b)
+          else moved.push(b)
+        }
+        m.blocks = keep
+        m._hidden = keep.length === 0
+      }
+      if (moved.length && last.blocks) {
+        // moved blocks first: they happened before the last message's own
+        // blocks, and the final text stays last overall
+        last.blocks = [...moved, ...last.blocks]
+      }
+      run = []
     }
     for (const msg of messages) {
       if (!msg) continue
       if (msg.role === 'user') flushRun()
-      else if (msg.role === 'agent') { run.push(msg.id); lastAgentId = msg.id }
+      else if (msg.role === 'agent') { run.push(msg); lastAgentId = msg.id }
     }
     flushRun()
 
     for (const msg of messages) {
       if (!msg || !msg.blocks) continue
-      const isTurnLast = msg.role === 'agent' && turnLast.has(msg.id)
       let lastTextIdx = -1
       msg.blocks.forEach((b, i) => { if (b.type === 'text') lastTextIdx = i })
       let procCount = 0
       msg.blocks.forEach((b, i) => {
-        b._isProc = (isTurnLast ? i !== lastTextIdx : true) && b.type !== 'permission'
+        b._isProc = i !== lastTextIdx && b.type !== 'permission'
         if (b._isProc) procCount++
       })
       msg.hasProcess = procCount > 0

@@ -35,7 +35,7 @@
     </view>
 
 
-    <view wx:for="{{messages}}" wx:key="id" id="msg-{{index}}" class="msg {{item.role}} {{selecting ? 'msg-selecting' : ''}} {{item._selected ? 'msg-selected' : ''}}"
+    <view wx:for="{{messages}}" wx:key="id" wx:if="{{!item._hidden}}" id="msg-{{index}}" class="msg {{item.role}} {{selecting ? 'msg-selecting' : ''}} {{item._selected ? 'msg-selected' : ''}}"
       bindlongpress="onLongPressMessage" data-id="{{item.id}}"
       bindtap="onTapMessage" data-id="{{item.id}}">
 

@@ -212,7 +212,7 @@
 
           <!-- ── Permission / AskUserQuestion block ── -->
           <view wx:elif="{{block.type === 'permission' && !block.hidden}}" class="perm-card">
-            <view class="perm-title">权限请求</view>
+            <view class="perm-title">{{block.kindLabel || '权限请求'}}</view>
             <view wx:if="{{block.input && block.questions.length === 0}}" class="perm-detail">
               <text>{{block.input}}</text>
             </view>
@@ -319,8 +319,8 @@
   <!-- Input bar (shifts up when action panel open) -->
   <view wx:if="{{!selecting}}" class="input-area" style="transform: translateY({{showActionMenu ? '-160rpx' : '0'}})">
     <view class="input-bar">
-      <!-- YOLO toggle -->
-      <view class="yolo-btn {{yoloMode ? 'active' : ''}}" bindtap="onToggleYolo">
+      <!-- YOLO toggle (hidden for agents without a permission-mode API) -->
+      <view wx:if="{{caps.permissionMode}}" class="yolo-btn {{yoloMode ? 'active' : ''}}" bindtap="onToggleYolo">
         <text class="yolo-label">Y</text>
       </view>
       <textarea
@@ -336,7 +336,7 @@
         cursor-spacing="20"
       />
       <!-- Abort / Send / Expand button -->
-      <view wx:if="{{thinking || sending}}" class="bar-btn abort-btn {{aborting ? 'loading' : ''}}" bindtap="onAbort">
+      <view wx:if="{{(thinking || sending) && caps.stop}}" class="bar-btn abort-btn {{aborting ? 'loading' : ''}}" bindtap="onAbort">
         <view class="abort-icon"></view>
       </view>
       <view wx:elif="{{inputText.length > 0}}" class="bar-btn send-btn {{sending ? 'disabled' : ''}}" bindtap="onSend">
@@ -351,7 +351,7 @@
   <!-- Action panel (fixed at bottom, separate from input bar) -->
   <view wx:if="{{showActionMenu && !selecting}}" class="action-panel-fixed">
     <view class="action-row">
-      <view class="action-item" bindtap="onChooseImage">
+      <view wx:if="{{caps.attachments}}" class="action-item" bindtap="onChooseImage">
         <view class="action-icon-circle action-icon-image">
           <view class="aicon-img"></view>
         </view>

@@ -6,6 +6,7 @@
  */
 
 const { parseMarkdown } = require('./markdown')
+const { kindLabel } = require('./providers')
 
 // ── Utility functions (stateless) ──
 
@@ -70,6 +71,9 @@ function buildInputDisplay(name, input) {
     case 'Glob': return input.pattern || ''
     case 'Read': return input.file_path || ''
     case 'List': return input.dir_path || input.path || ''
+    // codex tool names (connector adapter normalizes inputs to {command} etc.)
+    case 'exec': case 'shell': case 'local_shell': return input.command || input.cmd || ''
+    case 'apply_patch': return (input.changes || []).map(c => c.path || '').filter(Boolean).join(', ')
     default: return input.file_path || input.path || input.query || input.command || ''
   }
 }
@@ -95,6 +99,20 @@ function buildDiff(name, input) {
     const content = input.content || input.text || ''
     const lines = content.split('\n').map(l => ({ type: 'new', text: l }))
     return { filePath: input.file_path || '', lines }
+  }
+  // codex apply_patch: {changes: [{path, old_string, new_string}...]}
+  if (name === 'apply_patch' && Array.isArray(input.changes)) {
+    const lines = []
+    for (const change of input.changes) {
+      if (!isObject(change)) continue
+      if (typeof change.old_string === 'string' && typeof change.new_string === 'string') {
+        change.old_string.split('\n').forEach(l => lines.push({ type: 'old', text: l }))
+        change.new_string.split('\n').forEach(l => lines.push({ type: 'new', text: l }))
+      } else if (typeof change.new_string === 'string') {
+        change.new_string.split('\n').forEach(l => lines.push({ type: 'new', text: l }))
+      }
+    }
+    if (lines.length) return { filePath: input.changes.map(c => c.path || '').filter(Boolean).join(', '), lines }
   }
   return null
 }
@@ -195,6 +213,8 @@ function createParser() {
             toolId,
             tool: name,
             input: block.input,
+            kind: 'question',
+            kindLabel: kindLabel('question'),
             questions: (isObject(block.input) && Array.isArray(block.input.questions))
               ? block.input.questions : [],
             selectedAnswers: {},

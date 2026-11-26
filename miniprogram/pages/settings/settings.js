@@ -1,4 +1,5 @@
 const relay = require('../../utils/relay')
+const { normalizeProviders } = require('../../utils/providers')
 const RELAY_HTTP = relay.getRelayUrl().replace(/\/ws$/, '').replace(/^wss/, 'https').replace(/^ws/, 'http')
 
 const PRESET_WALLPAPERS = [
@@ -25,6 +26,7 @@ Page({
     keyListLoading: false,
     showGuide: false,
     relayUrlDisplay: '',
+    hubAgents: 'Claude Code',
   },
 
   onShow() {
@@ -32,6 +34,22 @@ Page({
     this._loadWallpaperName()
     this._checkAdmin()
     this._loadRelayUrlDisplay()
+    this._loadHubAgents()
+  },
+
+  // Agents available on the connected computer (hub-reported; older hubs or
+  // offline → claude-only, matching the previous hardcoded value)
+  _loadHubAgents() {
+    if (!relay.isConnected()) {
+      this.setData({ hubAgents: 'Claude Code' })
+      return
+    }
+    relay.getProviders()
+      .then((data) => {
+        const list = normalizeProviders(data).filter(p => p.available !== false)
+        this.setData({ hubAgents: list.map(p => p.label).join(' · ') || 'Claude Code' })
+      })
+      .catch(() => this.setData({ hubAgents: 'Claude Code' }))
   },
 
   _loadRelayUrlDisplay() {

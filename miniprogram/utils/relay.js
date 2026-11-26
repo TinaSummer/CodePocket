@@ -23,6 +23,9 @@ const MAX_RECONNECT = 20
 const pendingQueue = []
 let onPhoneActionCallback = null
 let pingInterval = null
+let lastPongAt = 0  // any inbound frame refreshes this — the watchdog tears down silent links
+const PING_INTERVAL = 25000
+const PONG_TIMEOUT = 75000  // 3 missed pings, same tolerance as the connector's watchdog
 
 const defaultConfig = require('./config')
 let localConfig = {}
@@ -251,6 +254,7 @@ function _openSocket(onEvent, onConnected) {
     if (gen !== connectGeneration) return  // Stale handler
     socketOpening = false
     isConnected = true
+    lastPongAt = Date.now()
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
       reconnectTimer = null
@@ -266,25 +270,47 @@ function _openSocket(onEvent, onConnected) {
       if (key || ct || st) {
         socketTask.send({ data: JSON.stringify({ type: 'pair', token: '', key, clientToken: ct, sessionToken: st, e2ePubKey: getE2EPubKeyB64() }) })
       }
-      // Send queued messages — inject e2ePubKey into any queued pair messages
+      // Send queued messages — inject e2ePubKey into any queued pair
+      // messages, and drop entries that waited too long (stale side-effect
+      // requests like DELETE/POST must not replay after a long outage).
       while (pendingQueue.length > 0) {
-        const data = pendingQueue.shift()
-        if (data && data.type === 'pair' && !data.e2ePubKey) data.e2ePubKey = getE2EPubKeyB64()
+        const item = pendingQueue.shift()
+        const data = item && item.msg
+        if (!data) continue
+        if (data.type !== 'pair' && Date.now() - (item.at || 0) > 30000) continue
+        if (data.type === 'pair' && !data.e2ePubKey) data.e2ePubKey = getE2EPubKeyB64()
         socketTask.send({ data: JSON.stringify(encryptMessage(data)) })
       }
       // Start heartbeat to keep connection alive
       if (pingInterval) clearInterval(pingInterval)
       pingInterval = setInterval(() => {
+        if (gen !== connectGeneration) return  // Stale handler
+        // Pong watchdog: a silently-dead TCP (NAT rebind / network switch /
+        // app suspend) never fires onClose in wx sockets — without this check
+        // every request buffers into the void and times out 20s later
+        // ("删除/发送/终止 没反应"). Force a reconnect instead.
+        if (Date.now() - lastPongAt > PONG_TIMEOUT) {
+          console.warn('[relay] 链路僵死(' + PONG_TIMEOUT / 1000 + 's 无响应), 强制重连')
+          if (pingInterval) { clearInterval(pingInterval); pingInterval = null }
+          isConnected = false
+          isPaired = false
+          socketOpening = false
+          try { socketTask.close({ fail() {} }) } catch {}
+          socketTask = null
+          scheduleReconnect()
+          return
+        }
         if (socketTask && isConnected) {
           socketTask.send({ data: JSON.stringify({ type: 'ping' }) })
         }
-      }, 25000)
+      }, PING_INTERVAL)
       if (onConnectedCallback) onConnectedCallback()
     })
   })
 
   socketTask.onMessage((res) => {
     if (gen !== connectGeneration) return  // Stale handler
+    lastPongAt = Date.now()  // any inbound frame proves the link is alive
     try {
       const msg = decryptMessage(JSON.parse(res.data))
       // Auto-save tokens from pairing
@@ -372,7 +398,10 @@ function send(data) {
     socketTask.send({ data: JSON.stringify(encryptMessage(data)) })
     return true
   }
-  pendingQueue.push(data)
+  // Timestamp queued items: requests that sat through a long offline gap
+  // must not replay on reconnect (duplicate sends, deletes for sessions
+  // that since became active). Expired entries are dropped at flush.
+  pendingQueue.push({ msg: data, at: Date.now() })
   return true
 }
 
@@ -658,8 +687,15 @@ module.exports = {
     })
   },
 
-  // Spawn a new Claude Code session in a directory
-  spawnSession(directory) {
+  // Agents available on the connected computer (older hubs 404 → caller falls
+  // back to claude-only via utils/providers.js)
+  getProviders() {
+    return restRequest('GET', '/api/providers')
+  },
+
+  // Spawn a new agent session in a directory (provider: claude/codex/...,
+  // omitted → claude for backward compatibility with older connectors)
+  spawnSession(directory, provider) {
     return new Promise((resolve, reject) => {
       const requestId = 'spawn_' + Date.now()
       const timeout = setTimeout(() => {
@@ -667,7 +703,7 @@ module.exports = {
         reject(new Error('timeout'))
       }, 45000)
       pendingRequests.set(requestId, { resolve, reject, timeout })
-      send({ type: 'spawn-session', requestId, directory })
+      send({ type: 'spawn-session', requestId, directory, ...(provider ? { provider } : {}) })
     })
   },
 

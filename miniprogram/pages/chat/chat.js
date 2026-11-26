@@ -8,6 +8,7 @@
  */
 
 const { createParser, formatTime, isObject, generateId, unwrapEnvelope } = require('../../utils/message-parser')
+const { PROVIDERS, DEFAULT_CAPS, providerOf, capsOf, kindLabel } = require('../../utils/providers')
 
 // Create a parser instance for this page
 const parser = createParser()
@@ -47,6 +48,12 @@ Page({
     sessionId: '',
     messages: [],
     inputText: '',
+    // Agent identity (URL param is a display fallback; session detail is
+    // authoritative once loaded) + capability gating. Defaults = claude/all-on,
+    // identical to pre-provider behavior.
+    provider: 'claude',
+    providerLabel: 'Claude',
+    caps: { ...DEFAULT_CAPS },
     thinking: false,
     thinkingSeconds: 0,
     sending: false,
@@ -174,7 +181,13 @@ Page({
   onLoad(options) {
     const sessionId = options.sessionId || ''
     this._sessionName = decodeURIComponent(options.name || '对话')
-    this.setData({ sessionId })
+    // Provider fallback from URL (spawn/resume navigation); overwritten by
+    // the authoritative session detail on first loadMessages()
+    const urlProvider = PROVIDERS[options.provider]
+    this.setData({
+      sessionId,
+      ...(urlProvider ? { provider: urlProvider.key, providerLabel: urlProvider.label } : {}),
+    })
     wx.setNavigationBarTitle({ title: this._sessionName })
 
     // Load wallpaper
@@ -313,6 +326,19 @@ Page({
         const pendingKeys = Object.keys(requests)
         remoteControlled = !!agentState.controlledByUser
 
+        // Authoritative agent identity + capabilities (hub-reported; sessions
+        // without these fields resolve to claude/all-on in providers.js)
+        if (sessionDetail.session) {
+          const provider = providerOf(sessionDetail.session)
+          const caps = capsOf(sessionDetail.session)
+          if (provider.key !== this.data.provider || provider.label !== this.data.providerLabel) {
+            this.setData({ provider: provider.key, providerLabel: provider.label })
+          }
+          if (JSON.stringify(caps) !== JSON.stringify(this.data.caps)) {
+            this.setData({ caps })
+          }
+        }
+
         if (pendingKeys.length > 0) {
           // Auto-approve if YOLO mode is on
           if (this.data.yoloMode) {
@@ -331,6 +357,9 @@ Page({
               requestId: reqId,
               tool: req.tool || '',
               input: typeof req.arguments === 'string' ? req.arguments : JSON.stringify(req.arguments || ''),
+              // Hub normalizes vendor approval types → kind; unknown = generic
+              kind: req.kind || '',
+              kindLabel: kindLabel(req.kind),
               questions: [],
               selectedAnswers: {},
             }
@@ -631,21 +660,88 @@ Page({
     } catch (err) {
       console.error('[chat] send failed', err)
       this.setData({ sending: false, thinking: false })
-      wx.showModal({
-        title: '发送失败',
-        content: '请确认终端已启动该对话（codepocket）',
-        confirmText: '启动对话',
-        cancelText: '关闭',
-        success: (res) => {
-          if (res.confirm) {
-            wx.switchTab({ url: '/pages/index/index' })
-          }
-        },
-      })
+      this._offerResumeOrRetry(err, sendText)
     }
   },
 
+  /**
+   * Send failed — figure out why and offer the right recovery path:
+   *  - session inactive (terminal process exited, e.g. after 终止) → offer
+   *    resume (继续对话) right here, carry over history + the unsent text
+   *  - request timeout (zombie link, auto-reconnecting) → tell the user to retry
+   *  - anything else → generic "start the conversation on the terminal" modal
+   */
+  async _offerResumeOrRetry(err, text) {
+    const relay = require('../../utils/relay')
+    const timedOut = err && err.message === 'Request timeout'
+    let inactive = false
+    // Only probe session state when the link answered (non-timeout error) —
+    // on a dead link this GET would just burn another 20s before the modal.
+    if (!timedOut) {
+      try {
+        const data = await relay.getSessionDetail(this.data.sessionId)
+        inactive = !!(data && data.session && !data.session.active)
+      } catch {}
+    }
+    if (inactive) {
+      wx.showModal({
+        title: '对话已结束',
+        content: '该对话的终端进程已退出，恢复后即可继续发送。',
+        confirmText: '继续对话',
+        cancelText: '关闭',
+        success: async (res) => {
+          if (!res.confirm) return
+          wx.showToast({ title: '恢复中...', icon: 'loading', duration: 60000 })
+          try {
+            const result = await relay.resumeSession(this.data.sessionId)
+            wx.hideToast()
+            if (result && result.sessionId) {
+              // Carry the history cache to the new session id so the
+              // reopened chat shows the full conversation immediately.
+              try {
+                const old = wx.getStorageSync(`msg_cache_${this.data.sessionId}`)
+                if (old && old.messages && old.messages.length > 0) {
+                  wx.setStorageSync(`msg_cache_${result.sessionId}`, old)
+                }
+              } catch {}
+              const app = getApp()
+              if (text) app.chatPrefill = text  // prefill the unsent message
+              wx.redirectTo({
+                url: `/pages/chat/chat?sessionId=${result.sessionId}&name=${encodeURIComponent(this._sessionName || '对话')}`,
+              })
+            } else {
+              wx.showToast({ title: '恢复中...', icon: 'none' })
+            }
+          } catch (e) {
+            wx.hideToast()
+            wx.showToast({ title: (e && e.message) || '恢复失败', icon: 'none' })
+          }
+        },
+      })
+      return
+    }
+    wx.showModal({
+      title: '发送失败',
+      content: timedOut
+        ? '网络连接中断，正在自动重连，请稍后重试'
+        : '请确认终端已启动该对话（codepocket）',
+      confirmText: timedOut ? '重试' : '启动对话',
+      cancelText: '关闭',
+      success: (res) => {
+        if (!res.confirm) return
+        if (timedOut) {
+          // Restore the drafted text and send again
+          this.setData({ inputText: text })
+          this.onSend()
+        } else {
+          wx.switchTab({ url: '/pages/index/index' })
+        }
+      },
+    })
+  },
+
   onToggleYolo() {
+    if (!this.data.caps.permissionMode) return  // agent has no permission-mode API
     const newMode = !this.data.yoloMode
     this.setData({ yoloMode: newMode })
     wx.setStorageSync(`yolo_${this.data.sessionId}`, newMode ? '1' : '')
@@ -963,6 +1059,7 @@ Page({
    * Choose an image from the device to attach to the next message.
    */
   async onChooseImage() {
+    if (!this.data.caps.attachments) return  // agent can't receive uploads
     this.setData({ showActionMenu: false })
     const relay = require('../../utils/relay')
     try { await relay.ensurePrivacyAuthorize() } catch { return }

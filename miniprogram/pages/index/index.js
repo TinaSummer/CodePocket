@@ -1,5 +1,7 @@
 const MOCK = false
 
+const { providerOf, capsOf, normalizeProviders, FALLBACK_PROVIDERS, setCachedProviders, PROVIDERS } = require('../../utils/providers')
+
 function formatRelative(ts) {
   if (!ts) return ''
   const diff = Date.now() - ts
@@ -11,11 +13,17 @@ function formatRelative(ts) {
 
 function mapSession(s) {
   const meta = s.metadata || {}
+  const provider = providerOf(s)
+  const caps = capsOf(s)
   return {
     id: s.id || '',
     name: meta.name || (meta.summary && meta.summary.text) || meta.path || s.id,
     path: meta.path || '',
-    agent: meta.flavor || s.model || 'claude',
+    provider: provider.key,
+    agent: provider.label,
+    badgeClass: provider.badgeClass,
+    canStop: caps.stop !== false,
+    canResume: caps.resume !== false,
     active: !!s.active,
     thinking: !!s.thinking,
     summary: (meta.summary && meta.summary.text) || '',
@@ -37,6 +45,13 @@ Page({
     dirEntries: [],
     dirLoading: false,
     dirError: '',
+    // Provider picker (new-session dialog) — filled from hub; claude-only fallback
+    spawnProviders: [],
+    newSessionProvider: '',
+    currentProviderLabel: 'Claude',
+    // List filter chips — only rendered when ≥2 providers actually present
+    providerChips: [],
+    providerFilter: '',
   },
 
   onShareAppMessage() {
@@ -68,6 +83,7 @@ Page({
       }
       this._restoreCache()
       this.loadSessions()
+      this._loadProviders()
     }
   },
 
@@ -112,7 +128,16 @@ Page({
         mapped._selected = this.data.editing && this.data.selectedIds.indexOf(mapped.id) >= 0
         return mapped
       })
-      this.setData({ sessions, loading: false })
+      // Filter chips appear only when the list actually mixes providers
+      const present = [...new Set(sessions.map(s => s.provider || 'claude'))]
+      const providerChips = present.length > 1
+        ? [{ key: '', label: '全部' }].concat(
+            present.map(k => ({ key: k, label: (PROVIDERS[k] && PROVIDERS[k].label) || k })))
+        : []
+      const providerFilter = providerChips.some(c => c.key === this.data.providerFilter)
+        ? this.data.providerFilter
+        : ''
+      this.setData({ sessions, loading: false, providerChips, providerFilter })
       this._saveCache(sessions)
       this._cleanMessageCaches(raw)
     } catch (e) {
@@ -138,13 +163,47 @@ Page({
         return
       }
       this.loadSessions()
+      this._loadProviders()
     }
+  },
+
+  // ── Providers (agent list reported by the computer; never hardcoded) ──
+
+  async _loadProviders() {
+    const relay = require('../../utils/relay')
+    // Cold start: WS not ready — skip the doomed request; onWsEvent('paired')
+    // re-triggers this once the pipe is up.
+    if (!relay.isReady()) return
+    let list
+    try {
+      // Older hubs: 404 / non-array → claude-only fallback
+      list = normalizeProviders(await relay.getProviders())
+    } catch {
+      list = FALLBACK_PROVIDERS.slice()
+    }
+    setCachedProviders(list)
+    // Only spawn-capable agents enter the new-session picker
+    const spawnable = list.filter(p => p.spawn)
+    this.setData({ spawnProviders: spawnable })
+    // Keep an open dialog's selection valid when the list changes underneath
+    if (this.data.showNewSession && spawnable.length > 0 &&
+        !spawnable.some(p => p.key === this.data.newSessionProvider)) {
+      this._applyProviderSelection(spawnable[0].key, spawnable)
+    }
+  },
+
+  _applyProviderSelection(key, spawnProviders) {
+    const list = spawnProviders || this.data.spawnProviders
+    const pick = list.find(p => p.key === key) || list[0]
+    if (!pick) return
+    this.setData({ newSessionProvider: pick.key, currentProviderLabel: pick.label })
   },
 
   onWsEvent(msg) {
     // Background pair just completed (cold start) — fetch now.
     if (msg.type === 'paired') {
       this.loadSessions()
+      this._loadProviders()
       return
     }
     if (msg.type === 'pair-error') {
@@ -162,7 +221,9 @@ Page({
     if (msg.type !== 'sse-event' || !msg.event) return
     const evt = msg.event
     if (evt.type === 'session-updated' || evt.type === 'message-received') {
-      this.loadSessions()
+      // Debounce bursts — a reload storm trips WeChat's service-thread watchdog
+      clearTimeout(this._reloadTimer)
+      this._reloadTimer = setTimeout(() => this.loadSessions(), 1500)
     }
   },
 
@@ -209,11 +270,15 @@ Page({
       success: async (res) => {
         if (!res.confirm) return
         const relay = require('../../utils/relay')
+        // Each request can wait up to 20s (hub offline / reconnecting) —
+        // show progress instead of silently doing nothing after the confirm.
+        wx.showLoading({ title: '删除中...', mask: true })
         let failed = 0
         for (const id of ids) {
           try { await relay.deleteSession(id) }
           catch { failed++ }
         }
+        wx.hideLoading()
         this.setData({ editing: false, selectedIds: [] })
         if (failed > 0) {
           wx.showToast({ title: `${failed} 个删除失败`, icon: 'none' })
@@ -248,8 +313,27 @@ Page({
   // ── New session ──
 
   onNewSession() {
-    this.setData({ showNewSession: true, newSessionDir: '', dirEntries: [], dirLoading: false, dirError: '', _currentDir: '' })
+    // Default: last used provider, else first spawnable (claude fallback)
+    let list = this.data.spawnProviders
+    if (!list.length) list = FALLBACK_PROVIDERS.slice()
+    const saved = wx.getStorageSync('last_spawn_provider')
+    const pick = list.find(p => p.key === saved) || list[0]
+    this.setData({
+      showNewSession: true, newSessionDir: '', dirEntries: [], dirLoading: false, dirError: '', _currentDir: '',
+      newSessionProvider: pick ? pick.key : 'claude',
+      currentProviderLabel: pick ? pick.label : 'Claude',
+    })
     this._loadDir('~')
+  },
+
+  onPickProvider(e) {
+    const { key } = e.currentTarget.dataset
+    this._applyProviderSelection(key)
+  },
+
+  onPickFilterChip(e) {
+    const { key } = e.currentTarget.dataset
+    this.setData({ providerFilter: key || '' })
   },
 
   onInputNewDir(e) {
@@ -298,12 +382,14 @@ Page({
     }
     this.setData({ spawning: true })
     const relay = require('../../utils/relay')
+    const provider = this.data.newSessionProvider || 'claude'
     try {
-      const result = await relay.spawnSession(dir)
+      const result = await relay.spawnSession(dir, provider)
+      try { wx.setStorageSync('last_spawn_provider', provider) } catch {}
       this.setData({ showNewSession: false, spawning: false })
       if (result.sessionId) {
         wx.navigateTo({
-          url: `/pages/chat/chat?sessionId=${result.sessionId}&name=${encodeURIComponent(dir)}`,
+          url: `/pages/chat/chat?sessionId=${result.sessionId}&name=${encodeURIComponent(dir)}&provider=${provider}`,
         })
       } else {
         wx.showToast({ title: '会话创建中...', icon: 'none' })
@@ -455,4 +541,8 @@ Page({
   },
 
   noop() {},
+
+  onUnload() {
+    clearTimeout(this._reloadTimer)
+  },
 })

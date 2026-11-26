@@ -29,7 +29,20 @@
     </view>
   </view>
 
+  <!-- Provider filter chips (multi-provider lists only) -->
+  <scroll-view wx:if="{{providerChips.length > 0 && !editing}}" class="filter-chips" scroll-x enable-flex>
+    <view
+      wx:for="{{providerChips}}" wx:key="key"
+      class="filter-chip {{providerFilter === item.key ? 'selected' : ''}}"
+      bindtap="onPickFilterChip"
+      data-key="{{item.key}}"
+    >
+      <text>{{item.label}}</text>
+    </view>
+  </scroll-view>
+
   <view wx:for="{{sessions}}" wx:key="id"
+    wx:if="{{!providerFilter || item.provider === providerFilter}}"
     class="session-card {{editing ? 'editable' : ''}} {{item._selected ? 'selected' : ''}}"
     bindtap="{{editing ? 'onToggleSelect' : 'openSession'}}"
     bindlongpress="onLongPress"
@@ -42,17 +55,17 @@
       <view class="session-status-dot {{item.active ? 'active' : (item.idle ? 'idle' : 'stopped')}}"></view>
       <text class="session-name">{{item.name || item.id}}</text>
       <!-- Action buttons (normal mode only) -->
-      <view wx:if="{{!editing && item.active}}" class="session-action" catchtap="onAbortSession" data-id="{{item.id}}">
+      <view wx:if="{{!editing && item.active && item.canStop !== false}}" class="session-action" catchtap="onAbortSession" data-id="{{item.id}}">
         <text class="action-stop">■</text>
       </view>
-      <view wx:elif="{{!editing && !item.active}}" class="session-action" catchtap="onResumeSession" data-id="{{item.id}}" data-name="{{item.summary.text}}">
+      <view wx:elif="{{!editing && !item.active && item.canResume !== false}}" class="session-action" catchtap="onResumeSession" data-id="{{item.id}}" data-name="{{item.summary.text}}">
         <text class="action-resume">▶</text>
       </view>
     </view>
     <text class="session-meta">{{item.agent || 'claude'}} · {{item.path || ''}}</text>
     <text wx:if="{{item.summary}}" class="session-summary">{{item.summary}}</text>
     <view class="session-badges">
-      <text class="badge badge-agent">{{item.agent || 'claude'}}</text>
+      <text class="badge {{item.badgeClass || 'badge-agent'}}">{{item.agent || 'Claude'}}</text>
       <text wx:if="{{item.pendingCount > 0}}" class="badge badge-pending">{{item.pendingCount}} 待审批</text>
     </view>
   </view>
@@ -66,6 +79,17 @@
   <view wx:if="{{showNewSession}}" class="ns-overlay" bindtap="onCancelNewSession">
     <view class="ns-dialog" catchtap="noop">
       <text class="ns-title">启动新会话</text>
+      <!-- Agent picker (hidden when only one spawnable agent — status quo) -->
+      <view wx:if="{{spawnProviders.length > 1}}" class="ns-provider-row">
+        <view
+          wx:for="{{spawnProviders}}" wx:key="key"
+          class="ns-provider-pill {{newSessionProvider === item.key ? 'selected' : ''}}"
+          bindtap="onPickProvider"
+          data-key="{{item.key}}"
+        >
+          <text>{{item.label}}</text>
+        </view>
+      </view>
       <!-- Path input -->
       <view class="ns-path-row">
         <input
@@ -104,7 +128,7 @@
           </view>
         </block>
       </view>
-      <text class="ns-hint">选择或输入目录路径，启动 Claude Code 进程</text>
+      <text class="ns-hint">选择或输入目录路径，启动 {{currentProviderLabel}} 进程</text>
       <view class="ns-actions">
         <view class="ns-btn ns-btn-cancel" bindtap="onCancelNewSession">
           <text>取消</text>

@@ -467,6 +467,22 @@ page {
   color: var(--warning);
 }
 
+/* Provider badges — same pill recipe as badge-agent, one accent per agent */
+.badge-codex {
+  background: rgba(102, 126, 234, 0.10);
+  color: #667eea;
+}
+
+.badge-zcode {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.badge-dsh {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
 /* ══════════════════════════════════════════
    Chat
    ══════════════════════════════════════════ */

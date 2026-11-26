@@ -21,7 +21,7 @@ module.exports.formatDate = formatDate
         <image class="si-img" src="/assets/icons/computer-blue.png" mode="aspectFit"/>
       </view>
       <text class="settings-label">已连接 Hub</text>
-      <text class="settings-value muted">Claude Code</text>
+      <text class="settings-value muted">{{hubAgents}}</text>
     </view>
     <view class="settings-row" bindtap="onShowRelayConfig">
       <view class="settings-icon" style="background:rgba(102,126,234,0.08);">

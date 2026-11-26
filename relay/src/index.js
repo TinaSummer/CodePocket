@@ -40,6 +40,8 @@ const WX_SECRET = process.env.WX_SECRET || ''
 const ADMIN_OPENIDS = (process.env.ADMIN_OPENIDS || '')
   .split(',').map(s => s.trim()).filter(Boolean)
 const DATA_DIR = process.env.DATA_DIR || '/opt/codepocket-relay/data'
+// Live phones ping every 25s; a client silent longer than this is a zombie
+const CLIENT_SWEEP_MS = parseInt(process.env.CLIENT_SWEEP_MS || '300000')
 const KEYS_FILE = path.join(DATA_DIR, 'keys.json')
 
 // ── COS config (optional, for share links) ──
@@ -206,6 +208,20 @@ setInterval(() => {
       console.log(`[relay] sweep: removing stale hub ${st.slice(0, 8)} (silent ${Math.round((now - h.lastSeen) / 1000)}s)`)
       cleanupHub(st)
     }
+  }
+  // Sweep zombie client sockets: live phones ping every 25s, so a client
+  // silent for 5 min is a dead TCP whose close never fired. Without this,
+  // hub.clients and the clients map accumulate garbage (observed clients=14
+  // for a single phone, "client-connected" broadcast x8 on hub re-register).
+  for (const [ct, client] of clients) {
+    const cs = connState.get(client.ws)
+    if (cs && now - cs.lastSeenAt <= CLIENT_SWEEP_MS) continue
+    if (cs) { cs.clientToken = ''; cs.hubToken = '' }
+    const h = client.hubToken ? hubs.get(client.hubToken) : null
+    if (h) h.clients.delete(client.ws)
+    clients.delete(ct)
+    try { client.ws.close() } catch {}
+    console.log(`[relay] sweep: removing stale client ${String(ct).slice(0, 8)} (silent ${cs ? Math.round((now - cs.lastSeenAt) / 1000) : '?'}s)`)
   }
   for (const [token, id] of pendingPairs) {
     const h = hubs.get(id)
@@ -481,7 +497,7 @@ app.get('/ws', upgradeWebSocket(() => ({
     const ip = (headers['x-forwarded-for'] || '').split(',')[0].trim()
       || headers['x-real-ip']
       || 'unknown'
-    connState.set(ws, { role: null, clientToken: '', hubToken: '', ip, keyId: '', e2ePubKey: '' })
+    connState.set(ws, { role: null, clientToken: '', hubToken: '', ip, keyId: '', e2ePubKey: '', lastSeenAt: Date.now() })
   },
 
   onMessage(event, ws) {
@@ -489,6 +505,7 @@ app.get('/ws', upgradeWebSocket(() => ({
     try { msg = JSON.parse(event.data) } catch { return }
     const state = connState.get(ws)
     if (!state) return
+    state.lastSeenAt = Date.now()  // any inbound frame proves the link is alive
 
     // Any message from a hub (its 25s ping included) refreshes liveness
     if (state.hubToken) {
@@ -693,7 +710,10 @@ app.get('/ws', upgradeWebSocket(() => ({
         const hub = findHubByClient(ws)
         if (!hub) { ws.send(JSON.stringify({ type: 'spawn-session-result', requestId: msg.requestId, success: false, error: 'Hub offline' })); return }
         pendingSpawnRequests.set(msg.requestId, { ws, expires: Date.now() + 60000 })
-        try { hub.ws.send(JSON.stringify({ type: 'spawn-session', requestId: msg.requestId, directory: msg.directory, enc: msg.enc })) } catch {
+        // provider travels inside the E2E `enc` envelope when encryption is on;
+        // this plaintext passthrough covers the non-E2E fallback path.
+        const provider = typeof msg.provider === 'string' ? msg.provider.slice(0, 32) : undefined
+        try { hub.ws.send(JSON.stringify({ type: 'spawn-session', requestId: msg.requestId, directory: msg.directory, ...(provider ? { provider } : {}), enc: msg.enc })) } catch {
           pendingSpawnRequests.delete(msg.requestId)
           ws.send(JSON.stringify({ type: 'spawn-session-result', requestId: msg.requestId, success: false, error: 'Hub offline' }))
         }

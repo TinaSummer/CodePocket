@@ -18,6 +18,19 @@ const crypto = require('crypto')
 const nacl = require('tweetnacl')
 const { HttpsProxyAgent } = require('https-proxy-agent')
 const { startMcpServer, handlePhoneActionResponse: onPhoneActionResponse } = require('../src/mcp-server')
+const agents = require('../src/agents')
+
+// Agent (codex/zcode) state changes surface as SSE events so the phone
+// refreshes — sendToRelay fans out one encrypted copy per paired device.
+// Throttled: bursts (poll loops, reconnect churn) must not flood the phone
+// with reload-triggering events (observed WeChat service-thread timeouts).
+let _lastAgentBroadcast = 0
+agents.onSessionEvent(() => {
+  const now = Date.now()
+  if (now - _lastAgentBroadcast < 3000) return
+  _lastAgentBroadcast = now
+  sendToRelay({ type: 'sse-event', event: { type: 'session-updated' } })
+})
 
 // ── Proxy detection ──
 
@@ -270,21 +283,28 @@ if (args[0] === 'stop') {
     console.log(`[codepocket] Stopped (PID ${pid})${extra}`)
     process.exit(0)
   }, 300)
+  // CRITICAL: do not fall through. The exit is scheduled 300ms out; without
+  // this return, execution continues to run(), whose foreground path sees
+  // "no daemon running", auto-starts a NEW daemon (stop never sticks), and
+  // spawns a claude session with the CLI args as prompt (trust banner +
+  // "--print needs input" error noise).
+  return
 }
 
-// Kill orphaned hub/runner processes by binary name (cross-platform).
-// The hub binary (cpkt-hub) also runs the runner/sync modes, so matching the
-// binary name catches every mode it was spawned in.
+// Kill orphaned hub processes (cross-platform). Only `hub start` mode is
+// targeted — the same binary also runs claude session wrappers and the
+// runner, so never match the bare binary name. Covers the shipped path
+// (`.../bin/codepocket hub start`) and dev/legacy `cpkt-hub` builds.
 function killOrphans() {
-  try {
-    if (process.platform === 'win32') {
-      execSync('taskkill /F /IM cpkt-hub.exe /T', { stdio: 'ignore' })
-    } else {
-      execSync('pkill -f cpkt-hub', { stdio: 'ignore' })
-    }
-    return 'hub'
-  } catch {}
-  return ''
+  const killed = []
+  const run = (cmd) => { try { execSync(cmd, { stdio: 'ignore' }); return true } catch { return false } }
+  if (process.platform === 'win32') {
+    if (run('powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name=\'codepocket.exe\' or Name=\'cpkt-hub.exe\'\\" | Where-Object { $_.CommandLine -match \'hub start\' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"')) killed.push('hub')
+  } else {
+    if (run('pkill -f "bin/codepocket hub start"')) killed.push('hub')
+    if (run('pkill -f "cpkt-hub hub start"')) killed.push('hub')
+  }
+  return [...new Set(killed)].join('+')
 }
 
 // 'logs' subcommand
@@ -682,7 +702,11 @@ function connectRelay() {
   if (proxyAgent) {
     log(`[codepocket] 使用代理: ${detectProxyUrl()}`)
   }
-  const wsOptions = proxyAgent ? { agent: proxyAgent } : {}
+  // handshakeTimeout: a wedged TLS/WS upgrade (TCP accepted but no response,
+  // e.g. CF edge holding the connection) fires neither open/close/error —
+  // without a timeout the daemon stays CONNECTING forever and the phone
+  // sees hub_offline while the process looks alive.
+  const wsOptions = { handshakeTimeout: 15000, ...(proxyAgent ? { agent: proxyAgent } : {}) }
 
   relayWs = new WebSocket(relayUrl, wsOptions)
 
@@ -757,8 +781,8 @@ function connectRelay() {
         break
       }
       case 'spawn-session': {
-        log(`[DEBUG:relay] >>> spawn-session received, directory=${msg.directory}`)
-        handleSpawnSession(msg.requestId, msg.directory)
+        log(`[DEBUG:relay] >>> spawn-session received, directory=${msg.directory}, provider=${msg.provider || 'claude'}`)
+        handleSpawnSession(msg.requestId, msg.directory, msg.provider)
         break
       }
       case 'resume-session': {
@@ -849,6 +873,40 @@ async function forwardToHub(requestId, method, p, body) {
     sendToRelay({ type: 'rest-response', requestId, status: 403, data: { error: 'Forbidden path' } }, peer)
     return
   }
+
+  // ── Agent routes: provider registry, codex/zcode namespaced sessions ──
+  // These are served by the connector itself (local files + codex app-server)
+  // and never reach the hub binary.
+  const pathOnly = p.split('?')[0]
+  try {
+    if (method === 'GET' && pathOnly === '/api/sessions') {
+      // Merge hub (claude) + agent sessions; agent sessions stay readable
+      // even when the hub is unreachable.
+      let hubData = {}
+      try {
+        let res = await doForwardToHub(requestId, method, p, body)
+        if (res.status === 401) {
+          try {
+            const token = await findHubToken()
+            jwt = await authenticateHub(token)
+            res = await doForwardToHub(requestId, method, p, body)
+          } catch {}
+        }
+        hubData = await res.json().catch(() => ({}))
+      } catch {}
+      sendToRelay({ type: 'rest-response', requestId, status: 200, data: agents.mergeSessionLists(hubData) }, peer)
+      return
+    }
+    const agentRes = await agents.handleRest(method, pathOnly, body)
+    if (agentRes) {
+      sendToRelay({ type: 'rest-response', requestId, status: agentRes.status, data: agentRes.data }, peer)
+      return
+    }
+  } catch (agentErr) {
+    sendToRelay({ type: 'rest-response', requestId, status: 500, data: { error: agentErr.message } }, peer)
+    return
+  }
+
   try {
     let res = await doForwardToHub(requestId, method, p, body)
     if (res.status === 401) {
@@ -879,27 +937,28 @@ async function handleAuthRequest(requestId, accessToken) {
   }
 }
 
-async function handleSpawnSession(requestId, directory) {
+async function handleSpawnSession(requestId, directory, provider) {
   log(`[DEBUG:spawn] === START spawn-session ===`)
-  log(`[DEBUG:spawn] requestId=${requestId}, raw directory=${directory}`)
+  log(`[DEBUG:spawn] requestId=${requestId}, raw directory=${directory}, provider=${provider || 'claude'}`)
   log(`[DEBUG:spawn] hubBin=${hubBin}, hubUrl=${hubUrl}, jwt=${jwt ? 'set' : 'EMPTY'}`)
 
-  if (!hubBin) {
-    log(`[DEBUG:spawn] FAIL: hubBin is null`)
-    sendSpawnResult(requestId, null, 'Hub binary not found')
+  // Agent selection: 'claude' (default, omit-safe for older miniprogram
+  // versions) or a connector-side agent backend.
+  const agentKey = (typeof provider === 'string' && provider) ? provider : 'claude'
+  if (!['claude', 'codex', 'zcode'].includes(agentKey)) {
+    sendSpawnResult(requestId, null, `${agentKey} 会话不能从手机创建（在对应客户端内新建）`)
     return
   }
+
   if (!directory || typeof directory !== 'string') {
     log(`[DEBUG:spawn] FAIL: directory invalid`)
     sendSpawnResult(requestId, null, 'Directory is required')
     return
   }
 
-  // Expand ~ to home directory
+  // Expand ~ and enforce the same home-only boundary for every agent
   directory = directory.replace(/^~/, os.homedir())
   const absDir = path.resolve(directory)
-
-  // Only allow spawning in home directory
   const home = os.homedir()
   if (!absDir.startsWith(home)) {
     log(`[DEBUG:spawn] FAIL: directory outside home: ${absDir}`)
@@ -909,6 +968,35 @@ async function handleSpawnSession(requestId, directory) {
   if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
     log(`[DEBUG:spawn] FAIL: directory does not exist: ${absDir}`)
     sendSpawnResult(requestId, null, 'Directory does not exist')
+    return
+  }
+
+  // Codex: connector-side adapter (codex app-server) — no hub involved
+  if (agentKey === 'codex') {
+    try {
+      const sessionId = await agents.spawn('codex', absDir)
+      sendSpawnResult(requestId, sessionId)
+    } catch (e) {
+      sendSpawnResult(requestId, null, e.message || 'Codex 会话启动失败')
+    }
+    return
+  }
+
+  // ZCode/GLM: created on the desktop via the ws2 relay (createSession command).
+  // The desktop's active workspace is used — dir selection is advisory only.
+  if (agentKey === 'zcode') {
+    try {
+      const sessionId = await agents.spawn('zcode', absDir)
+      sendSpawnResult(requestId, sessionId)
+    } catch (e) {
+      sendSpawnResult(requestId, null, e.message || 'GLM 会话创建失败（需 ZCode 桌面端在线并开启远控）')
+    }
+    return
+  }
+
+  if (!hubBin) {
+    log(`[DEBUG:spawn] FAIL: hubBin is null`)
+    sendSpawnResult(requestId, null, 'Hub binary not found')
     return
   }
 
@@ -1016,6 +1104,13 @@ async function handleResumeSession(requestId, sessionId) {
   log(`[DEBUG:resume] === START resume-session ===`)
   log(`[DEBUG:resume] requestId=${requestId}, sessionId=${sessionId}`)
   const peer = takePeer(requestId)
+
+  // Agent-namespaced sessions are persistent (codex rollout / zcode desktop) —
+  // "resume" is a no-op that returns the same id; the chat page opens directly.
+  if (typeof sessionId === 'string' && (sessionId.startsWith('codex:') || sessionId.startsWith('zcode:'))) {
+    sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId }, peer)
+    return
+  }
 
   if (!hubBin) {
     sendToRelay({ type: 'resume-session-result', requestId, success: false, error: 'Hub binary not found' }, peer)

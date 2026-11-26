@@ -138,7 +138,8 @@ function connectRelay() {
   let savedSession = null
   try { savedSession = JSON.parse(fs.readFileSync(SESSION_FILE, 'utf-8')) } catch {}
 
-  relayWs = new WebSocket(relayUrl)
+  // handshakeTimeout — see bin/codepocket.js connectRelay for rationale
+  relayWs = new WebSocket(relayUrl, { handshakeTimeout: 15000 })
 
   relayWs.on('open', () => {
     console.log('[Relay] connected')

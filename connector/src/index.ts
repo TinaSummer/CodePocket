@@ -156,7 +156,9 @@ function startSSE() {
 
 function connectRelay() {
   try {
-    relayWs = new WebSocket(relayUrl)
+    // handshakeTimeout — a wedged TLS/WS upgrade fires neither open nor error;
+    // without it the connector can hang in CONNECTING forever.
+    relayWs = new WebSocket(relayUrl, { handshakeTimeout: 15000 })
   } catch (err) {
     console.error(`[Relay] connect failed, retrying in 5s...`)
     setTimeout(connectRelay, 5000)

@@ -145,6 +145,11 @@ node -e "
 log_info "[4/5] 发布平台子包..."
 for pkg in darwin-arm64 darwin-x64 linux-x64 win32-x64; do
   pkg_name=$(node -p "require('./packages/$pkg/package.json').name")
+  pkg_ver=$(node -p "require('./packages/$pkg/package.json').version")
+  if npm view "$pkg_name@$pkg_ver" version &>/dev/null; then
+    log_warn "  $pkg_name@$pkg_ver 已发布，跳过"
+    continue
+  fi
   log_info "  publish $pkg_name..."
   (cd "packages/$pkg" && npm publish --access public)
 done

@@ -21,7 +21,7 @@
     scroll-y
     scroll-into-view="{{scrollToId}}"
     scroll-top="{{anchorScrollTop}}"
-    scroll-with-animation
+    scroll-with-animation="{{scrollAnimated}}"
     enhanced
     show-scrollbar="{{false}}"
     bindscroll="onScroll"

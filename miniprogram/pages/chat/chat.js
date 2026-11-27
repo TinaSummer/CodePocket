@@ -58,6 +58,7 @@ Page({
     thinkingSeconds: 0,
     sending: false,
     scrollToId: '',
+    scrollAnimated: true,
     anchorScrollTop: 0, // only written when compensating a history prepend
     lastAgentId: '', // live agent message id (streaming display)
     aborting: false,
@@ -390,7 +391,8 @@ Page({
         this._saveCache(merged)
       }
       if (this._isNearBottom) {
-        this.scrollToBottom()
+        // streaming correction — instant, no glide
+        this.scrollToBottom(false)
       }
 
       // Detect if agent is still actively processing
@@ -1353,18 +1355,23 @@ Page({
       .exec()
   },
 
-  scrollToBottom() {
+  scrollToBottom(animated = true) {
     setTimeout(() => {
       // Anchor on the trailing spacer, not the last message: with a long
       // last message scroll-into-view aligns its *top* with the viewport,
       // so the "bottom" scroll landed mid-content and visually glided a
       // long way. The spacer always sits at the true bottom, and landing
       // there keeps the at-bottom check in onScroll consistent.
+      //
+      // Streaming micro-corrections (already near bottom, content grew a
+      // little) must jump INSTANTLY — an animated glide after every reload
+      // reads as the view being "pulled around". Animation is only for big
+      // jumps (send, page enter).
       const id = 'bottom-anchor'
       // Mark this scroll as programmatic so onScroll doesn't treat the
       // animation's intermediate positions as the user leaving the bottom.
-      this._programmaticScrollUntil = Date.now() + 600
-      this.setData({ scrollToId: id })
+      this._programmaticScrollUntil = Date.now() + (animated ? 600 : 150)
+      this.setData({ scrollAnimated: animated, scrollToId: id })
       // Clear after scroll completes so it doesn't stick around
       setTimeout(() => {
         if (this.data.scrollToId === id) {

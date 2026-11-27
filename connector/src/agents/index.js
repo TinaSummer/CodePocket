@@ -142,6 +142,10 @@ function handleRest(method, p, body) {
             .catch(e => err(502, e.message))
         }
         return err(405, 'method not allowed')
+      case 'permission-mode':
+        // Old miniprogram versions send this automatically — no-op success
+        // keeps them quiet; ZCode permission mode is desktop-owned.
+        return method === 'POST' ? ok({ ok: true }) : err(405, 'method not allowed')
       default:
         return err(400, '该操作暂不支持 ZCode 会话（引擎读 + 中继发之外的能力开发中）')
     }

@@ -192,6 +192,11 @@ class ZcodeRelayClient {
     if (type === rpc.RS.EventFire) {
       const h = this.listeners.get(id)
       if (h && msg.body !== undefined) h(msg.body)
+      // Conversation deltas (reply streaming) → notify so the phone reloads;
+      // daemon-side broadcast is throttled. Without this the reply only
+      // appears after a manual refresh (observed UX gap).
+      if (this.debug) console.log('[zcode-relay] event-fire:', JSON.stringify(msg.body).slice(0, 150))
+      notifyCb()
       return
     }
   }

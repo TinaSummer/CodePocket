@@ -12,6 +12,7 @@ const live = require('./codexLive')
 const zcode = require('./zcodeIndex')
 const zcodeLive = require('./zcodeLive')
 const zcodeEngine = require('./zcodeEngine')
+const zcodeStore = require('./zcodeStore')
 const registry = require('./registry')
 
 function ok(data) { return { status: 200, data } }
@@ -129,10 +130,14 @@ function handleRest(method, p, body) {
       case '': return method === 'GET' ? ok(zcodeDetail(id)) : err(405, 'method not allowed')
       case 'messages':
         if (method === 'GET') {
-          // 历史经引擎读取（与桌面会话互通）；引擎不可用时回落到只读提示
+          // Primary: direct read-only SQLite (no runtime conflicts, works while
+          // the desktop app holds the session). Fallback: engine; then notice.
+          const fromStore = zcodeStore.available() ? zcodeStore.readMessages(id) : null
+          if (fromStore) return ok(fromStore)
           return zcodeEngine.readMessages(id)
+            .then(r => (r.error ? Promise.reject(new Error(r.error)) : r))
             .then(r => ok(r))
-            .catch(e => ok(zcode.readMessages(id)))
+            .catch(() => ok(zcode.readMessages(id)))
         }
         if (method === 'POST') {
           const text = body && body.text

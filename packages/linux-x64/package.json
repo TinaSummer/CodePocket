@@ -1,6 +1,6 @@
 {
   "name": "@tina_summer/codepocket-linux-x64",
-  "version": "2.7.4",
+  "version": "2.7.5",
   "description": "CodePocket Hub binary for Linux x64",
   "os": [
     "linux"

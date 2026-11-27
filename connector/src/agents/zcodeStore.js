@@ -60,15 +60,18 @@ function readMessages(sessionId, limit = 100) {
       }
       if (!blocks.length) continue
       const at = info.time && info.time.created
+      const isUser = info.role === 'user'
+      // Hub ground truth (verified): user content = {type:'text', text, attachments}
+      const userText = isUser ? blocks.filter(b => b.type === 'text').map(b => b.text).join('\n') : ''
       out.push({
         id: m.id,
         createdAt: at || Date.now(),
         invokedAt: at || null,
         status: 'completed',
         content: {
-          role: info.role === 'user' ? 'user' : 'agent',
-          content: info.role === 'user'
-            ? { type: 'user', message: { content: blocks } }
+          role: isUser ? 'user' : 'agent',
+          content: isUser
+            ? { type: 'text', text: userText, attachments: [] }
             : { type: 'output', data: { type: 'assistant', message: { content: blocks } } },
         },
       })

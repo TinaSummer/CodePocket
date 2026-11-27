@@ -133,12 +133,13 @@ function readMessages(sessionIdStr) {
   const messages = []
   let seq = 0
 
-  // Accumulator: consecutive agent-ish items merge into one agent message;
-  // tool outputs become one user-role message (parser updates tool blocks).
+  // Accumulator: consecutive agent-ish items merge into one agent message.
+  // Tool outputs attach INTO the agent envelope's blocks — the parser's
+  // parseAgentBlocks tool_result branch pairs state and hides them there;
+  // emitting them as user messages left empty bubbles + tools stuck running.
   let agentBlocks = null
   let agentAt = null
   let resultBlocks = null
-  let resultAt = null
 
   const flushAgent = () => {
     if (agentBlocks && agentBlocks.length) {
@@ -148,7 +149,18 @@ function readMessages(sessionIdStr) {
   }
   const flushResults = () => {
     if (resultBlocks && resultBlocks.length) {
-      messages.push(envelope(`m${seq++}`, resultAt, 'user', resultBlocks))
+      if (agentBlocks) {
+        // same turn: results belong to this agent message
+        for (const b of resultBlocks) agentBlocks.push(b)
+      } else {
+        // results after a user message (orphaned) — append to the last agent
+        // envelope so its tools complete
+        const lastAgent = [...messages].reverse().find(m => m.content.role === 'agent')
+        if (lastAgent) {
+          const target = lastAgent.content.content.data.message.content
+          for (const b of resultBlocks) target.push(b)
+        }
+      }
     }
     resultBlocks = null
   }
@@ -203,9 +215,11 @@ function readMessages(sessionIdStr) {
       }
       case 'custom_tool_call_output':
       case 'function_call_output': {
-        flushAgent()
-        if (!resultBlocks) { resultBlocks = []; resultAt = at }
+        // keep accumulating into the CURRENT agent envelope (results may
+        // interleave with more tool_use calls in the same turn)
+        if (!resultBlocks) resultBlocks = []
         resultBlocks.push(toToolResult(item))
+        flushResults()
         break
       }
       default:
@@ -219,9 +233,20 @@ function readMessages(sessionIdStr) {
 }
 
 function envelope(id, createdAt, role, blocks) {
-  const data = role === 'user'
-    ? { type: 'user', message: { content: blocks } }
-    : { type: 'assistant', message: { content: blocks } }
+  // Hub ground truth (verified): user messages carry content={type:'text',...}
+  // directly; agent messages are wrapped in the output envelope. The parser
+  // (extractUserText) only reads the flat user shape.
+  if (role === 'user') {
+    const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('\n')
+    return {
+      id,
+      createdAt: createdAt || Date.now(),
+      invokedAt: createdAt || null,
+      status: 'completed',
+      content: { role, content: { type: 'text', text, attachments: [] } },
+    }
+  }
+  const data = { type: 'assistant', message: { content: blocks } }
   return {
     id,
     createdAt: createdAt || Date.now(),

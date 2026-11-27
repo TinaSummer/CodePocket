@@ -322,7 +322,7 @@ class ZcodeRelayClient {
     return true
   }
 
-  sendMessage(sessionIdRaw, text) {
+  async sendMessage(sessionIdRaw, text) {
     if (!this.bridge) throw new Error('ZCode 中继未连接')
     const sessionId = String(sessionIdRaw).replace(/^zcode:/, '')
     const envelope = {
@@ -338,10 +338,14 @@ class ZcodeRelayClient {
       },
       issuedAt: Date.now(),
     }
-    return this.call('zcode-agent', 'sendConversationCommandV4', {
+    const r = await this.call('zcode-agent', 'sendConversationCommandV4', {
       workspacePath: this.bridge.workspaceKey.startsWith('/') ? this.bridge.workspaceKey : this.bridge.workspaceKey,
       envelope,
     })
+    // Accepted → the user message lands in the store; notify immediately so
+    // the phone shows it without waiting for the first conversation event.
+    if (!r || r.status === 'accepted') notifyCb()
+    return r
   }
 
   /**

@@ -158,12 +158,14 @@ function normalizeMessages(raw) {
 }
 
 function envelope(id, createdAt, role, blocks) {
+  // Hub ground truth (verified): user content = {type:'text', text, attachments}
+  const userText = role === 'user' ? blocks.filter(b => b.type === 'text').map(b => b.text).join('\n') : ''
   return {
     id, createdAt: createdAt || Date.now(), invokedAt: createdAt || null, status: 'completed',
     content: {
       role,
       content: role === 'user'
-        ? { type: 'user', message: { content: blocks } }
+        ? { type: 'text', text: userText, attachments: [] }
         : { type: 'output', data: { type: 'assistant', message: { content: blocks } } },
     },
   }

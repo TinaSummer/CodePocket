@@ -54,6 +54,7 @@ function readMessages(sessionId, limit = 100) {
       const blocks = []
       for (const p of parts) {
         if (typeof p.text !== 'string' || !p.text.trim()) continue
+        if (p.synthetic === true) continue  // system prompts / token counters
         if (p.type === 'reasoning') blocks.push({ type: 'thinking', text: p.text })
         else if (p.type === 'text') blocks.push({ type: 'text', text: p.text })
         // step-start / step-finish carry no display text

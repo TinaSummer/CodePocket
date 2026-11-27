@@ -69,9 +69,41 @@ function _codexDetail(sessionId) {
 function zcodeDetail(sessionId) {
   const detail = zcode.sessionDetail(sessionId)
   if (detail.session) {
-    detail.session.capabilities = zcodeLive.isReady() ? zcodeLive.LIVE_CAPS : { ...zcode.READONLY_CAPS, resume: true, share: true }
+    detail.session.capabilities = zcodeLive.isReady() ? zcodeLive.LIVE_CAPS : { ...zcode.READONLY_CAPS, resume: true, share: true, spawn: true }
   }
   return detail
+}
+
+/**
+ * Merge the live streaming overlay into a store snapshot for GET messages:
+ * while a turn is in flight the desktop store only holds committed parts, so
+ * we drop partial post-user rows and append the overlay's live blocks. When
+ * the store catches up (turn fully committed) the overlay self-expires and
+ * the snapshot passes through unchanged.
+ */
+function applyStreamOverlay(sessionId, result) {
+  try {
+    if (!result || !Array.isArray(result.messages)) return result
+    const overlay = zcodeLive.peekStreamOverlay(sessionId)
+    if (!overlay) return result
+    const messages = result.messages
+    let lastUserIdx = -1
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].content && messages[i].content.role === 'user') { lastUserIdx = i; break }
+    }
+    const base = lastUserIdx >= 0 ? messages.slice(0, lastUserIdx + 1) : messages
+    const out = base.concat([{
+      id: overlay.id,
+      createdAt: overlay.updatedAt,
+      invokedAt: overlay.updatedAt,
+      status: 'streaming',
+      content: {
+        role: 'agent',
+        content: { type: 'output', data: { type: 'assistant', message: { content: overlay.blocks } } },
+      },
+    }])
+    return { ...result, messages: out }
+  } catch { return result }
 }
 
 /**
@@ -133,10 +165,10 @@ function handleRest(method, p, body) {
           // Primary: direct read-only SQLite (no runtime conflicts, works while
           // the desktop app holds the session). Fallback: engine; then notice.
           const fromStore = zcodeStore.available() ? zcodeStore.readMessages(id) : null
-          if (fromStore) return ok(fromStore)
+          if (fromStore) return ok(applyStreamOverlay(id, fromStore))
           return zcodeEngine.readMessages(id)
             .then(r => (r.error ? Promise.reject(new Error(r.error)) : r))
-            .then(r => ok(r))
+            .then(r => ok(applyStreamOverlay(id, r)))
             .catch(() => ok(zcode.readMessages(id)))
         }
         if (method === 'POST') {

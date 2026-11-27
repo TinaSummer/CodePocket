@@ -117,11 +117,80 @@ class ZcodeRelayClient {
     this.rpcId = 0
     this.taskViewEpoch = null
     this.taskViewSeq = 0
+    this.conversationListenerId = null  // EventListen id for onDynamicConversationFrame
+    // Streaming overlay: live turn content from ws2 row deltas, keyed by raw
+    // sessionId. The desktop store commits parts only when complete — this
+    // buffer is what makes replies appear token-by-token on the phone.
+    this.streamBuffers = new Map()
     this.pending = new Map()      // rpcId → {resolve, reject}
     this.listeners = new Map()    // rpcId → handler(data)
     this.bridge = null            // { bridgeSessionId, bridgeGeneration, workspaceKey }
     this.ready = false
     this.debug = !!process.env.CODEPOCKET_ZCODE_DEBUG
+  }
+
+  /** Apply a conversation wire frame to the streaming buffer. */
+  _applyStreamFrame(body) {
+    try {
+      const wire = Array.isArray(body) ? body[0] : body
+      if (!wire || typeof wire !== 'object') return
+      const topic = wire.topic || (wire.frame && wire.frame.topic) || ''
+      if (!topic.startsWith('conversation/')) return
+      const sid = topic.slice('conversation/'.length)
+      const payload = wire.frame && wire.frame.payload
+      if (!payload) return
+      let buf = this.streamBuffers.get(sid)
+      if (!buf) {
+        buf = { rows: new Map(), order: [], lastAt: 0, terminalAt: 0 }
+        this.streamBuffers.set(sid, buf)
+      }
+      buf.lastAt = Date.now()
+      const deltas = payload.deltas || []
+      for (const op of deltas) {
+        if (!op || typeof op !== 'object') continue
+        if (op.op === 'row.appended' || op.op === 'row.upserted') {
+          const row = op.row || {}
+          if (!row.rowId) continue
+          if (!buf.rows.has(row.rowId)) buf.order.push(row.rowId)
+          const prev = buf.rows.get(row.rowId) || {}
+          buf.rows.set(row.rowId, {
+            kind: row.kind || prev.kind || 'text',
+            text: typeof row.text === 'string' && row.text ? row.text : (prev.text || ''),
+            name: row.name || row.toolName || prev.name,
+          })
+        } else if (op.op === 'row.delta') {
+          const row = buf.rows.get(op.rowId)
+          if (row && op.path === 'text' && typeof op.append === 'string') {
+            row.text += op.append
+          }
+        } else if (op.op === 'state.updated') {
+          const status = op.patch && op.patch.status
+          if (status && status !== 'running') buf.terminalAt = Date.now()
+        }
+      }
+    } catch { /* overlay must never break the relay */ }
+  }
+
+  /**
+   * Live-turn overlay for a session, or null. Built from buffered stream rows.
+   * Stale buffers (turn ended >8s ago, or silent >90s) are discarded.
+   */
+  getStreamOverlay(sessionIdRaw) {
+    const sid = String(sessionIdRaw).replace(/^zcode:/, '')
+    const buf = this.streamBuffers.get(sid)
+    if (!buf) return null
+    const now = Date.now()
+    if (buf.terminalAt && now - buf.terminalAt > 8000) { this.streamBuffers.delete(sid); return null }
+    if (!buf.terminalAt && now - buf.lastAt > 90000) { this.streamBuffers.delete(sid); return null }
+    const blocks = []
+    for (const rowId of buf.order) {
+      const row = buf.rows.get(rowId)
+      if (!row || !row.text) continue
+      if (row.kind === 'reasoning') blocks.push({ type: 'thinking', text: row.text })
+      else blocks.push({ type: 'text', text: row.text })
+    }
+    if (!blocks.length) return null
+    return { id: 'zcode-live-' + buf.lastAt, blocks, updatedAt: buf.lastAt }
   }
 
   sendWire(obj) {
@@ -145,7 +214,18 @@ class ZcodeRelayClient {
 
   handlePayload(p) {
     const zt = p.zcode_type
-    if (this.debug) console.log('[zcode-relay <<]', JSON.stringify(p).slice(0, 220))
+    if (this.debug) {
+      let desc = JSON.stringify(p).slice(0, 220)
+      if (zt === 'rpc-frame' && p.dataBase64) {
+        try {
+          const msg = rpc.decodeMessage(Buffer.from(p.dataBase64, 'base64'))
+          desc = `rpc-frame type=${msg.type} id=${msg.header && msg.header[1]}` +
+            (msg.type === 204 ? ' topic=' + ((Array.isArray(msg.body) ? msg.body[0] : msg.body) || {}).topic : '') +
+            ' len=' + p.messageBytes
+        } catch { /* keep raw desc */ }
+      }
+      console.log('[zcode-relay <<]', desc)
+    }
     if (zt === 'mobile-task-view-request' && p.epoch) this.taskViewEpoch = p.epoch
     if (zt === 'bootstrap-response' || zt === 'workspace-bridge-ready' || zt === 'workspace-bridge-error') {
       const cb = this.pending.get(p.requestId)
@@ -192,9 +272,9 @@ class ZcodeRelayClient {
     if (type === rpc.RS.EventFire) {
       const h = this.listeners.get(id)
       if (h && msg.body !== undefined) h(msg.body)
-      // Conversation deltas (reply streaming) → notify so the phone reloads;
-      // daemon-side broadcast is throttled. Without this the reply only
-      // appears after a manual refresh (observed UX gap).
+      // Conversation deltas (reply streaming) → live overlay + notify so the
+      // phone reloads. daemon-side broadcast is throttled.
+      this._applyStreamFrame(msg.body)
       if (this.debug) console.log('[zcode-relay] event-fire:', JSON.stringify(msg.body).slice(0, 150))
       notifyCb()
       return
@@ -442,6 +522,29 @@ class ZcodeRelayClient {
       visibility: 'foreground',
     }, 30000)
     this.conversationSub = sub && (sub.ack || sub)
+    // 5. attach the frame upstream — the web client's EventListen on
+    //    onDynamicConversationFrame is what actually delivers deltas (the
+    //    subscribe call alone never pushes events; verified the hard way).
+    if (this.conversationListenerId === null) {
+      this.conversationListenerId = ++this.rpcId
+      this.listeners.set(this.conversationListenerId, (data) => this._applyStreamFrame(data))
+      const listenFrame = rpc.encodeRequest(rpc.RT.EventListen, this.conversationListenerId, 'zcode-agent', 'onDynamicConversationFrame', {
+        workspacePath: this.bridge.workspaceKey,
+      })
+      this.rpcSeq += 1
+      this.sendPayload({
+        zcode_type: 'rpc-frame',
+        bridgeSessionId: this.bridge.bridgeSessionId,
+        bridgeGeneration: this.bridge.bridgeGeneration || 1,
+        seq: this.rpcSeq,
+        messageSeq: this.rpcSeq,
+        fragmentIndex: 0, fragmentCount: 1,
+        messageBytes: listenFrame.length,
+        checksum: { algorithm: 'crc32', value: crc32(listenFrame).toString(16) },
+        dataBase64: listenFrame.toString('base64'),
+      })
+      if (this.debug) console.log('[zcode-relay] conversation frame upstream attached, listen id:', this.conversationListenerId)
+    }
     if (this.debug) console.log('[zcode-relay] conversation subscribed:', JSON.stringify(this.conversationSub).slice(0, 160))
   }
 
@@ -529,7 +632,13 @@ function liveInfo() {
   return { connected: isReady(), caps: LIVE_CAPS }
 }
 
+/** Module-level overlay peek (null when not connected). */
+function peekStreamOverlay(sessionId) {
+  return client ? client.getStreamOverlay(sessionId) : null
+}
+
 module.exports = {
   LIVE_CAPS, readDeviceConfig, readJwt,
   getClient, sendMessage, createSession, isReady, liveInfo, onSessionEvent,
+  peekStreamOverlay,
 }

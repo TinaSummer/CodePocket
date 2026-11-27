@@ -213,6 +213,11 @@ async function refresh(st) {
       st.active = isActive
       if (!isActive && st.poller) { clearInterval(st.poller); st.poller = null }
       notify()
+    } else if (isActive) {
+      // Live updates DURING a turn (rollout is appended incrementally) — the
+      // daemon broadcast is throttled to 3s and pages debounce, so poll-rate
+      // notify is safe; idle stays silent (no storms).
+      notify()
     }
   } catch { /* transient read failure — keep last known state */ }
 }

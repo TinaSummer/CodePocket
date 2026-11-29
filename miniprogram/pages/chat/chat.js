@@ -374,6 +374,20 @@ Page({
         }
       } catch {}
 
+      // Protect just-sent user messages from being wiped by a reload that
+      // races ahead of the server persisting them (zcode writes async).
+      // If the current list ends with a local user message that the server
+      // response doesn't yet contain, keep it appended.
+      if (this.data.messages.length > 0) {
+        const lastMsg = this.data.messages[this.data.messages.length - 1]
+        if (lastMsg && lastMsg.role === 'user' && String(lastMsg.id || '').startsWith('local_')) {
+          const hasNewUser = merged.length > 0 && merged[merged.length - 1] &&
+            merged[merged.length - 1].role === 'user' &&
+            merged[merged.length - 1].text === lastMsg.text
+          if (!hasNewUser) merged.push(lastMsg)
+        }
+      }
+
       // Skip update if messages haven't actually changed
       const prevLen = this.data.messages.length
       const newLen = merged.length

@@ -41,7 +41,7 @@ function listSessions(limit = 60) {
   try {
     const stmt = db.prepare(
       'SELECT task_id, title, task_status, provider, model, workspace_path, created_at, updated_at ' +
-      'FROM tasks WHERE deleted = 0 AND host_id = \'local\' AND provider = \'glm\' ' +
+      'FROM tasks WHERE deleted = 0 AND archived = 0 AND host_id = \'local\' AND provider = \'glm\' ' +
       'ORDER BY updated_at DESC LIMIT ?')
     return stmt.all(limit).map(row => ({
       id: 'zcode:' + row.task_id,

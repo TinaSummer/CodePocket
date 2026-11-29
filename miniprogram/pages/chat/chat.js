@@ -683,23 +683,30 @@ Page({
   /**
    * Send failed — figure out why and offer the right recovery path:
    *  - session inactive (terminal process exited, e.g. after 终止) → offer
-   *    resume (继续对话) right here, carry over history + the unsent text
+   *    resume (继续对话) right here, carry over history + the unsent text;
+   *    persistent-store agents (no process to restart) skip this
    *  - request timeout (zombie link, auto-reconnecting) → tell the user to retry
-   *  - anything else → generic "start the conversation on the terminal" modal
+   *  - anything else → generic "start the conversation on the terminal" modal,
+   *    or the real error + retry for persistent-store agents
    */
   async _offerResumeOrRetry(err, text) {
     const relay = require('../../utils/relay')
     const timedOut = err && err.message === 'Request timeout'
     let inactive = false
+    let persistent = false
     // Only probe session state when the link answered (non-timeout error) —
     // on a dead link this GET would just burn another 20s before the modal.
     if (!timedOut) {
       try {
         const data = await relay.getSessionDetail(this.data.sessionId)
         inactive = !!(data && data.session && !data.session.active)
+        persistent = !!providerOf(data && data.session).persistent
       } catch {}
     }
-    if (inactive) {
+    // Persistent-store agents (GLM) are idle whenever no turn is running and
+    // resume is a no-op for them — 继续对话 would hide the real error behind
+    // a button that can't fix anything.
+    if (inactive && !persistent) {
       wx.showModal({
         title: '对话已结束',
         content: '该对话的终端进程已退出，恢复后即可继续发送。',
@@ -736,16 +743,21 @@ Page({
       })
       return
     }
+    // Persistent-store agents retry in place with the real error on screen;
+    // process-backed ones are pointed back to the list to restart the talk.
+    const retry = timedOut || persistent
     wx.showModal({
       title: '发送失败',
       content: timedOut
         ? '网络连接中断，正在自动重连，请稍后重试'
-        : '请确认终端已启动该对话（codepocket）',
-      confirmText: timedOut ? '重试' : '启动对话',
+        : persistent
+          ? ((err && err.message) || '请重试')
+          : '请确认终端已启动该对话（codepocket）',
+      confirmText: retry ? '重试' : '启动对话',
       cancelText: '关闭',
       success: (res) => {
         if (!res.confirm) return
-        if (timedOut) {
+        if (retry) {
           // Restore the drafted text and send again
           this.setData({ inputText: text })
           this.onSend()

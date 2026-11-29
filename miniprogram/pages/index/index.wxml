@@ -58,7 +58,7 @@
       <view wx:if="{{!editing && item.active && item.canStop !== false}}" class="session-action" catchtap="onAbortSession" data-id="{{item.id}}">
         <text class="action-stop">■</text>
       </view>
-      <view wx:elif="{{!editing && !item.active && item.canResume !== false}}" class="session-action" catchtap="onResumeSession" data-id="{{item.id}}" data-name="{{item.summary.text}}">
+      <view wx:elif="{{!editing && !item.active && item.canResume !== false}}" class="session-action" catchtap="onResumeSession" data-id="{{item.id}}" data-name="{{item.name}}">
         <text class="action-resume">▶</text>
       </view>
     </view>

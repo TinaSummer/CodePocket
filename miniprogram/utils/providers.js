@@ -14,7 +14,9 @@
 const PROVIDERS = {
   claude: { key: 'claude', label: 'Claude', badgeClass: 'badge-agent' },
   codex:  { key: 'codex',  label: 'Codex',  badgeClass: 'badge-codex' },
-  zcode:  { key: 'zcode',  label: 'GLM',    badgeClass: 'badge-zcode' },
+  // persistent: the session lives in a store, not a terminal process — idle
+  // only means no turn is running, and "resume" just reopens the same session
+  zcode:  { key: 'zcode',  label: 'GLM',    badgeClass: 'badge-zcode', persistent: true },
   dsh:    { key: 'dsh',    label: 'DSH',    badgeClass: 'badge-dsh' },
 }
 

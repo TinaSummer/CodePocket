@@ -17,6 +17,12 @@ const registry = require('./registry')
 
 function ok(data) { return { status: 200, data } }
 function err(status, message) { return { status, data: { error: message } } }
+/** Non-negative integer query param, or null when absent/invalid. */
+function intParam(v) {
+  if (v === undefined || v === '') return null
+  const n = Number(v)
+  return Number.isInteger(n) && n >= 0 ? n : null
+}
 
 function providers() {
   return registry.listProviders()
@@ -108,9 +114,10 @@ function applyStreamOverlay(sessionId, result) {
 
 /**
  * Handle an agent-namespaced REST call. Returns {status, data} or null when
- * the path belongs to the hub. `p` is the request path without query string.
+ * the path belongs to the hub. `p` is the request path without query string,
+ * `query` its parsed parameters ({} when absent).
  */
-function handleRest(method, p, body) {
+function handleRest(method, p, body, query = {}) {
   if (p === '/api/providers') {
     if (method !== 'GET') return err(405, 'method not allowed')
     return ok(providers())
@@ -164,8 +171,10 @@ function handleRest(method, p, body) {
         if (method === 'GET') {
           // Primary: direct read-only SQLite (no runtime conflicts, works while
           // the desktop app holds the session). Fallback: engine; then notice.
-          const fromStore = zcodeStore.available() ? zcodeStore.readMessages(id) : null
-          if (fromStore) return ok(applyStreamOverlay(id, fromStore))
+          const beforeSeq = intParam(query.beforeSeq)
+          const fromStore = zcodeStore.available() ? zcodeStore.readMessages(id, intParam(query.limit), beforeSeq) : null
+          // The live overlay belongs to the newest page — older pages are settled history
+          if (fromStore) return ok(beforeSeq === null ? applyStreamOverlay(id, fromStore) : fromStore)
           return zcodeEngine.readMessages(id)
             .then(r => (r.error ? Promise.reject(new Error(r.error)) : r))
             .then(r => ok(applyStreamOverlay(id, r)))

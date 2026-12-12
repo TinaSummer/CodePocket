@@ -15,30 +15,45 @@ const path = require('path')
 const os = require('os')
 const readline = require('readline')
 const crypto = require('crypto')
-const nacl = require('tweetnacl')
 const { HttpsProxyAgent } = require('https-proxy-agent')
 const { startMcpServer, handlePhoneActionResponse: onPhoneActionResponse } = require('../src/mcp-server')
 const agents = require('../src/agents')
 
 // Agent (codex/zcode) state changes surface as SSE events so the phone
-// refreshes — sendToRelay fans out one encrypted copy per paired device.
-// Throttled: bursts (poll loops, reconnect churn) must not flood the phone
-// with reload-triggering events (observed WeChat service-thread timeouts).
+// refreshes. Throttled: bursts (poll loops, reconnect churn) must not flood
+// the phone with reload-triggering events.
 let _lastAgentBroadcast = 0
 agents.onSessionEvent(() => {
   const now = Date.now()
-  if (now - _lastAgentBroadcast < 3000) return
+  if (now - _lastAgentBroadcast < 1000) return
   _lastAgentBroadcast = now
   sendToRelay({ type: 'sse-event', event: { type: 'session-updated' } })
 })
 
-// ── Proxy detection ──
+// ── Proxy detection (direct by default; opt-in via CODEPOCKET_USE_PROXY=1) ──
+
+function isNoProxyTarget(targetUrl) {
+  const noProxy = process.env.NO_PROXY || process.env.no_proxy || ''
+  if (!noProxy || !targetUrl) return false
+  let host = ''
+  try { host = new URL(targetUrl).hostname.toLowerCase() } catch { return false }
+  for (const raw of noProxy.split(',')) {
+    const rule = raw.trim().toLowerCase()
+    if (!rule) continue
+    if (rule === '*') return true
+    if (host === rule || host.endsWith('.' + rule.replace(/^\./, ''))) return true
+  }
+  return false
+}
 
 /**
- * Detect proxy URL from standard environment variables.
- * Returns the proxy URL string or null if no proxy is configured.
+ * CodePocket's own relay traffic connects directly by default (system proxies
+ * like Clash add extra hops/latency to the domestic relay). Set
+ * CODEPOCKET_USE_PROXY=1 to opt into HTTPS_PROXY/HTTP_PROXY/ALL_PROXY.
  */
-function detectProxyUrl() {
+function detectProxyUrl(targetUrl) {
+  if (process.env.CODEPOCKET_USE_PROXY !== '1') return null
+  if (isNoProxyTarget(targetUrl)) return null
   return (
     process.env.HTTPS_PROXY ||
     process.env.https_proxy ||
@@ -50,12 +65,8 @@ function detectProxyUrl() {
   )
 }
 
-/**
- * Create a proxy agent if a proxy is configured, otherwise return undefined.
- * Used for both fetch() and WebSocket connections.
- */
-function createProxyAgent() {
-  const proxyUrl = detectProxyUrl()
+function createProxyAgent(targetUrl) {
+  const proxyUrl = detectProxyUrl(targetUrl)
   if (!proxyUrl) return undefined
   try {
     return new HttpsProxyAgent(proxyUrl)
@@ -549,7 +560,18 @@ async function startSSE() {
         buffer = lines.pop() || ''
         for (const line of lines) {
           if (line.startsWith('data:')) {
-            try { sendToRelay({ type: 'sse-event', event: JSON.parse(line.slice(5).trim()) }) } catch {}
+            try {
+              const evt = JSON.parse(line.slice(5).trim())
+              // Skip Hub's 10s heartbeat noise — WS has its own ping/pong keepalive
+              if (evt && evt.type === 'heartbeat') continue
+              // Slim message-received payloads before pushing over WS so the phone
+              // can render them directly at 0-RTT without pulling 500KB+ base64 images
+              if (evt && evt.type === 'message-received' && evt.message) {
+                sendToRelay({ type: 'sse-event', event: { ...evt, message: slimMessage(evt.message) } })
+              } else {
+                sendToRelay({ type: 'sse-event', event: evt })
+              }
+            } catch {}
           }
         }
       }
@@ -561,129 +583,7 @@ async function startSSE() {
   } catch (e) { log(`[codepocket] SSE error: ${e?.message}, retry in 5s`); setTimeout(startSSE, 5000) }
 }
 
-// ── End-to-end encryption (X25519 + XSalsa20-Poly1305) ──
-// The relay only forwards e2ePubKey + opaque `enc` envelopes; it cannot decrypt.
-// Nonces are counter-based with a direction tag to avoid reuse across directions
-// under the same shared key: connector uses 0xFF prefix, phone uses 0x00.
-//
-// MULTI-CLIENT: several devices (phone 体验版/正式版, DevTools) may pair with the
-// same key. Each client has its own keypair, so we keep ONE shared key PER client
-// pubkey. A single global key would let only the last-paired client decrypt —
-// every other device silently received `data: undefined`.
-
-let e2eKeypair = null                       // { publicKey, secretKey } Uint8Arrays (X25519)
-const e2eClientKeys = new Map()             // clientPubKeyB64 -> Uint8Array(32) shared key
-const e2eNonceCounters = new Map()          // clientPubKeyB64 -> counter (connector→phone)
-const e2ePeerByRequest = new Map()          // requestId -> clientPubKeyB64 (route responses)
-
-function ensureE2EKeypair() {
-  if (e2eKeypair) return e2eKeypair
-  // Node has crypto.randomBytes — nacl.box.keyPair auto-detects it
-  e2eKeypair = nacl.box.keyPair()
-  return e2eKeypair
-}
-
-function getE2EPubKeyB64() {
-  return Buffer.from(ensureE2EKeypair().publicKey).toString('base64')
-}
-
-function setPeerE2EPubKey(peerPubKeyB64) {
-  if (!peerPubKeyB64 || typeof peerPubKeyB64 !== 'string') return
-  try {
-    const peerPub = Buffer.from(peerPubKeyB64, 'base64')
-    if (peerPub.length !== 32) return
-    e2eClientKeys.set(peerPubKeyB64, nacl.box.before(peerPub, ensureE2EKeypair().secretKey))
-    log(`[codepocket] ✓ E2E 加密通道已建立 (client ${peerPubKeyB64.slice(0, 6)}..., 共 ${e2eClientKeys.size} 个客户端)`)
-  } catch (e) {
-    log(`[codepocket] E2E 密钥协商失败: ${e.message}`)
-  }
-}
-
-function nextNonce(pubKeyB64) {
-  const c = (e2eNonceCounters.get(pubKeyB64) || 0) + 1
-  e2eNonceCounters.set(pubKeyB64, c)
-  const n = new Uint8Array(24)
-  n[0] = 0xFF  // connector→phone direction tag
-  let rest = c
-  for (let i = 6; i >= 1; i--) { n[i] = rest & 0xff; rest = Math.floor(rest / 256) }
-  return n
-}
-
-// Encrypt for ONE specific client. Unknown peer → undefined (caller sends plaintext).
-function e2eEncryptFor(pubKeyB64, obj) {
-  const key = e2eClientKeys.get(pubKeyB64)
-  if (!key) return undefined
-  try {
-    const msgBytes = Buffer.from(JSON.stringify(obj), 'utf8')
-    const nonce = nextNonce(pubKeyB64)
-    const cipher = nacl.secretbox(msgBytes, nonce, key)
-    if (!cipher) return undefined
-    return { n: Buffer.from(nonce).toString('base64'), c: Buffer.from(cipher).toString('base64') }
-  } catch { return undefined }
-}
-
-// Inbound may come from ANY connected client — try every known key.
-// Returns { content, from: clientPubKeyB64 } or undefined.
-function e2eDecrypt(envelope) {
-  if (!envelope || typeof envelope !== 'object') return undefined
-  if (typeof envelope.n !== 'string' || typeof envelope.c !== 'string') return undefined
-  if (e2eClientKeys.size === 0) return undefined
-  try {
-    const nonce = new Uint8Array(Buffer.from(envelope.n, 'base64'))
-    const cipher = new Uint8Array(Buffer.from(envelope.c, 'base64'))
-    for (const [pub, key] of e2eClientKeys) {
-      const plain = nacl.secretbox.open(cipher, nonce, key)
-      if (plain) return { content: JSON.parse(Buffer.from(plain).toString('utf8')), from: pub }
-    }
-  } catch {}
-  return undefined
-}
-
-// Pack a message for sending: moves sensitive fields into an `enc` envelope.
-// Routing fields (type, requestId, actionId, success, status, ok) stay plaintext.
-// peerPubB64: respond to a specific client. undefined → single-client fallback
-// (broadcast callers use sendToRelay which fans out per client instead).
-function encryptMessage(msg, peerPubB64) {
-  if (e2eClientKeys.size === 0) return msg
-  const routing = ['type', 'requestId', 'actionId', 'success', 'status', 'ok', 'reconnected']
-  const content = {}
-  for (const [k, v] of Object.entries(msg)) {
-    if (!routing.includes(k) && k !== '_e2eFrom') content[k] = v
-  }
-  if (Object.keys(content).length === 0) return msg
-  const enc = e2eEncryptFor(peerPubB64, content)
-  if (!enc) return msg
-  const out = { type: msg.type }
-  for (const k of routing) if (k in msg) out[k] = msg[k]
-  out.enc = enc
-  return out
-}
-
-// Unpack a received message: merges decrypted content back from `enc`,
-// remembering which client sent it so the response can be encrypted for them.
-function decryptMessage(msg) {
-  if (!msg || !msg.enc || e2eClientKeys.size === 0) return msg
-  const r = e2eDecrypt(msg.enc)
-  if (r) {
-    delete msg.enc
-    Object.assign(msg, r.content)
-    msg._e2eFrom = r.from
-    if (msg.requestId) e2ePeerByRequest.set(msg.requestId, r.from)
-  } else {
-    log(`[E2E] 解密失败(未知客户端密钥) requestId=${msg.requestId || '?'}`)
-  }
-  return msg
-}
-
-// Pop the originating client for a request (one-shot; deleted after read).
-function takePeer(requestId) {
-  if (!requestId) return undefined
-  const p = e2ePeerByRequest.get(requestId)
-  e2ePeerByRequest.delete(requestId)
-  return p
-}
-
-// ── Relay ──
+// ── Relay (direct WSS/TLS transport, no app-layer E2E overhead) ──
 
 function connectRelay() {
   let savedSession = null
@@ -697,10 +597,10 @@ function connectRelay() {
   if (relayPingInterval) { clearInterval(relayPingInterval); relayPingInterval = null }
   if (relayWs) { try { relayWs.removeAllListeners() } catch {} try { relayWs.close() } catch {} relayWs = null }
 
-  // Detect proxy from env vars (HTTPS_PROXY / HTTP_PROXY / ALL_PROXY)
-  const proxyAgent = createProxyAgent()
+  // Direct by default; opt-in proxy only when CODEPOCKET_USE_PROXY=1
+  const proxyAgent = createProxyAgent(relayUrl)
   if (proxyAgent) {
-    log(`[codepocket] 使用代理: ${detectProxyUrl()}`)
+    log(`[codepocket] 使用代理: ${detectProxyUrl(relayUrl)}`)
   }
   // handshakeTimeout: a wedged TLS/WS upgrade (TCP accepted but no response,
   // e.g. CF edge holding the connection) fires neither open/close/error —
@@ -717,7 +617,6 @@ function connectRelay() {
       type: 'register',
       key: relayKey,
       sessionToken: savedSession?.sessionToken || undefined,
-      e2ePubKey: getE2EPubKeyB64(),
     }))
     // Pong watchdog: relay replies to app-level ping. If it goes silent
     // (zombie TCP after a relay restart / NAT drop), close() alone may never
@@ -725,16 +624,16 @@ function connectRelay() {
     relayLastPong = Date.now()
     relayPingInterval = setInterval(() => {
       if (relayWs?.readyState !== WebSocket.OPEN) return
-      if (Date.now() - relayLastPong > 75000) {
-        log('[codepocket] ⚠ Relay 75s 无 pong,强制重连')
+      if (Date.now() - relayLastPong > 45000) {
+        log('[codepocket] ⚠ Relay 45s 无 pong,强制重连')
         try { relayWs.removeAllListeners() } catch {}
         try { relayWs.close() } catch {}
         relayWs = null
-        setTimeout(connectRelay, 1000)
+        setTimeout(connectRelay, 500)
         return
       }
       relayWs.send(JSON.stringify({ type: 'ping' }))
-    }, 25000)
+    }, 15000)
   })
 
   relayWs.on('message', (raw) => {
@@ -743,7 +642,6 @@ function connectRelay() {
     let msg
     try { msg = JSON.parse(raw.toString()) } catch { return }
     if (msg.type === 'pong') return
-    msg = decryptMessage(msg)
     switch (msg.type) {
       case 'registered': {
         try {
@@ -758,7 +656,6 @@ function connectRelay() {
         break
       }
       case 'client-connected': {
-        if (msg.clientE2EPubKey) setPeerE2EPubKey(msg.clientE2EPubKey)
         log('[codepocket] ✓ 小程序已连接')
         break
       }
@@ -806,50 +703,37 @@ function connectRelay() {
     if (relayConnectFailures === 3) {
       log(`[codepocket] ⚠ 连续 ${relayConnectFailures} 次连接 Relay 失败`)
       if (proxyAgent) {
-        log(`[codepocket]   已使用代理 ${detectProxyUrl()} 但仍无法连接`)
+        log(`[codepocket]   已使用代理 ${detectProxyUrl(relayUrl)} 但仍无法连接`)
         log(`[codepocket]   检查代理端口是否正确、代理是否支持 WebSocket`)
       } else {
         log(`[codepocket]   可能是网络限制拦截了 WebSocket 连接`)
         log(`[codepocket]   方案 1: 手机开热点, 电脑连热点重试`)
-        log(`[codepocket]   方案 2: 设环境变量 HTTPS_PROXY=http://127.0.0.1:端口号 走代理`)
+        log(`[codepocket]   方案 2: 设环境变量 CODEPOCKET_USE_PROXY=1 HTTPS_PROXY=http://127.0.0.1:端口号 走代理`)
         log(`[codepocket]   方案 3: 联系 IT 开白名单`)
       }
     }
-    setTimeout(connectRelay, 3000)
+    setTimeout(connectRelay, 1500)
   })
   relayWs.on('error', () => { relayWs?.close() })
 }
 
-function sendToRelay(msg, peerPubB64) {
+function sendToRelay(msg) {
   if (relayWs?.readyState !== WebSocket.OPEN) return
-  if (peerPubB64 !== undefined) {
-    // Routed response — encrypt for the requesting client only
-    relayWs.send(JSON.stringify(encryptMessage(msg, peerPubB64)))
-  } else if (e2eClientKeys.size <= 1) {
-    const pub = e2eClientKeys.size ? e2eClientKeys.keys().next().value : undefined
-    relayWs.send(JSON.stringify(encryptMessage(msg, pub)))
-  } else {
-    // Broadcast (sse-event / phone-action): one copy per client key so every
-    // paired device can decrypt its own; others ignore the opaque copy.
-    for (const pub of e2eClientKeys.keys()) {
-      relayWs.send(JSON.stringify(encryptMessage(msg, pub)))
-    }
-  }
+  relayWs.send(JSON.stringify(msg))
 }
 
 function sendSpawnResult(requestId, sessionId, error) {
-  const peer = takePeer(requestId)
   const msg = error
     ? { type: 'spawn-session-result', requestId, success: false, error }
     : { type: 'spawn-session-result', requestId, success: true, sessionId }
   // Retry sending if relay connection is temporarily down
   if (relayWs?.readyState === WebSocket.OPEN) {
-    relayWs.send(JSON.stringify(encryptMessage(msg, peer)))
+    relayWs.send(JSON.stringify(msg))
   } else {
     log(`[codepocket] Relay not open, retrying spawn result in 2s...`)
     setTimeout(() => {
       if (relayWs?.readyState === WebSocket.OPEN) {
-        relayWs.send(JSON.stringify(encryptMessage(msg, peer)))
+        relayWs.send(JSON.stringify(msg))
       } else {
         log(`[codepocket] Failed to send spawn result, relay still down`)
       }
@@ -867,10 +751,9 @@ async function doForwardToHub(requestId, method, p, body) {
 }
 
 async function forwardToHub(requestId, method, p, body) {
-  const peer = takePeer(requestId)
   // Only allow proxying to /api/ paths
   if (!p || !p.startsWith('/api/')) {
-    sendToRelay({ type: 'rest-response', requestId, status: 403, data: { error: 'Forbidden path' } }, peer)
+    sendToRelay({ type: 'rest-response', requestId, status: 403, data: { error: 'Forbidden path' } })
     return
   }
 
@@ -894,16 +777,18 @@ async function forwardToHub(requestId, method, p, body) {
         }
         hubData = await res.json().catch(() => ({}))
       } catch {}
-      sendToRelay({ type: 'rest-response', requestId, status: 200, data: agents.mergeSessionLists(hubData) }, peer)
+      sendToRelay({ type: 'rest-response', requestId, status: 200, data: agents.mergeSessionLists(hubData) })
       return
     }
-    const agentRes = await agents.handleRest(method, pathOnly, body)
+    // Agent routes see the query too (history paging: limit / beforeSeq)
+    const query = Object.fromEntries(new URLSearchParams(p.split('?')[1] || ''))
+    const agentRes = await agents.handleRest(method, pathOnly, body, query)
     if (agentRes) {
-      sendToRelay({ type: 'rest-response', requestId, status: agentRes.status, data: agentRes.data }, peer)
+      sendToRelay({ type: 'rest-response', requestId, status: agentRes.status, data: agentRes.data })
       return
     }
   } catch (agentErr) {
-    sendToRelay({ type: 'rest-response', requestId, status: 500, data: { error: agentErr.message } }, peer)
+    sendToRelay({ type: 'rest-response', requestId, status: 500, data: { error: agentErr.message } })
     return
   }
 
@@ -917,23 +802,104 @@ async function forwardToHub(requestId, method, p, body) {
       } catch {}
     }
     const data = await res.json().catch(() => ({}))
-    sendToRelay({ type: 'rest-response', requestId, status: res.status, data }, peer)
+    const outData = (method === 'GET' && res.ok && /^\/api\/sessions\/[^/]+\/messages$/.test(pathOnly) && !p.includes('full=1'))
+      ? slimMessagesResponse(data)
+      : data
+    sendToRelay({ type: 'rest-response', requestId, status: res.status, data: outData })
   } catch (err) {
-    sendToRelay({ type: 'rest-response', requestId, status: 502, data: { error: err.message } }, peer)
+    sendToRelay({ type: 'rest-response', requestId, status: 502, data: { error: err.message } })
+  }
+}
+
+// Trim bulky intermediate payloads (tool_result outputs & base64 images,
+// thinking signatures, large Write/Edit inputs) before sending over the
+// mobile relay WS pipe. Final assistant text & user messages stay 100% intact.
+const SLIM_TRUNC = 600
+function slimClip(s) {
+  return (typeof s === 'string' && s.length > SLIM_TRUNC)
+    ? `${s.slice(0, SLIM_TRUNC)}\n…(已省略 ${s.length - SLIM_TRUNC} 字符)`
+    : s
+}
+
+function slimBlocks(blocks) {
+  if (!Array.isArray(blocks)) return blocks
+  return blocks.map((b) => {
+    if (!b || typeof b !== 'object') return b
+    if (b.type === 'thinking') {
+      return { type: 'thinking', thinking: slimClip(b.thinking) }
+    }
+    if (b.type === 'tool_result') {
+      let content = b.content
+      if (typeof content === 'string') {
+        content = slimClip(content)
+      } else if (Array.isArray(content)) {
+        content = content.map((c) => {
+          if (!c || typeof c !== 'object') return c
+          if (c.type === 'text') return { ...c, text: slimClip(c.text) }
+          // Claude Read() on screenshots embeds 500KB+ base64 images in tool_result;
+          // mobile doesn't render them — strip so refreshes stay tiny & instant.
+          if (c.type === 'image') return { type: 'text', text: '[图片]' }
+          return c
+        })
+      }
+      return { ...b, content }
+    }
+    if (b.type === 'tool_use' && b.input && typeof b.input === 'object') {
+      let changed = false
+      const input = {}
+      for (const [k, v] of Object.entries(b.input)) {
+        if (typeof v === 'string' && v.length > SLIM_TRUNC) {
+          input[k] = slimClip(v)
+          changed = true
+        } else {
+          input[k] = v
+        }
+      }
+      return changed ? { ...b, input } : b
+    }
+    return b
+  })
+}
+
+function slimMessage(m) {
+  const msgObj = m?.content?.content?.data?.message
+  if (!msgObj || !Array.isArray(msgObj.content)) return m
+  return {
+    ...m,
+    content: {
+      ...m.content,
+      content: {
+        ...m.content.content,
+        data: {
+          ...m.content.content.data,
+          message: {
+            ...msgObj,
+            content: slimBlocks(msgObj.content),
+          },
+        },
+      },
+    },
+  }
+}
+
+function slimMessagesResponse(data) {
+  if (!data || !Array.isArray(data.messages)) return data
+  return {
+    ...data,
+    messages: data.messages.map(slimMessage),
   }
 }
 
 async function handleAuthRequest(requestId, accessToken) {
-  const peer = takePeer(requestId)
   try {
     const res = await fetch(`${hubUrl}/api/auth`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ accessToken }),
     })
-    sendToRelay({ type: 'auth-response', requestId, ok: res.ok, data: await res.json() }, peer)
+    sendToRelay({ type: 'auth-response', requestId, ok: res.ok, data: await res.json() })
   } catch (err) {
-    sendToRelay({ type: 'auth-response', requestId, ok: false, data: { error: err.message } }, peer)
+    sendToRelay({ type: 'auth-response', requestId, ok: false, data: { error: err.message } })
   }
 }
 
@@ -1103,21 +1069,20 @@ async function handleSpawnSession(requestId, directory, provider) {
 async function handleResumeSession(requestId, sessionId) {
   log(`[DEBUG:resume] === START resume-session ===`)
   log(`[DEBUG:resume] requestId=${requestId}, sessionId=${sessionId}`)
-  const peer = takePeer(requestId)
 
   // Agent-namespaced sessions are persistent (codex rollout / zcode desktop) —
   // "resume" is a no-op that returns the same id; the chat page opens directly.
   if (typeof sessionId === 'string' && (sessionId.startsWith('codex:') || sessionId.startsWith('zcode:'))) {
-    sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId }, peer)
+    sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId })
     return
   }
 
   if (!hubBin) {
-    sendToRelay({ type: 'resume-session-result', requestId, success: false, error: 'Hub binary not found' }, peer)
+    sendToRelay({ type: 'resume-session-result', requestId, success: false, error: 'Hub binary not found' })
     return
   }
   if (!sessionId) {
-    sendToRelay({ type: 'resume-session-result', requestId, success: false, error: 'Session ID is required' }, peer)
+    sendToRelay({ type: 'resume-session-result', requestId, success: false, error: 'Session ID is required' })
     return
   }
 
@@ -1134,14 +1099,14 @@ async function handleResumeSession(requestId, sessionId) {
       })
     }
     if (!res.ok) {
-      sendToRelay({ type: 'resume-session-result', requestId, success: false, error: `Session not found (${res.status})` }, peer)
+      sendToRelay({ type: 'resume-session-result', requestId, success: false, error: `Session not found (${res.status})` })
       return
     }
     const data = await res.json()
     const session = data.session || data
     const directory = (session.metadata?.path || '').replace(/^~/, os.homedir())
     if (!directory) {
-      sendToRelay({ type: 'resume-session-result', requestId, success: false, error: 'Session has no working directory' }, peer)
+      sendToRelay({ type: 'resume-session-result', requestId, success: false, error: 'Session has no working directory' })
       return
     }
 
@@ -1264,35 +1229,34 @@ async function handleResumeSession(requestId, sessionId) {
     if (newSessionId) {
       // Don't delete old session — mini-program needs it for message history
       log(`[DEBUG:resume] RESULT: new session=${newSessionId}, old session=${sessionId} preserved for history`)
-      sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId: newSessionId, oldSessionId: sessionId }, peer)
+      sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId: newSessionId, oldSessionId: sessionId })
     } else {
       log(`[DEBUG:resume] RESULT: no new session found after 30 polls`)
-      sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId: null, warning: 'Session resuming' }, peer)
+      sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId: null, warning: 'Session resuming' })
     }
   } catch (err) {
     log(`[DEBUG:resume] EXCEPTION: ${err.message}`)
-    sendToRelay({ type: 'resume-session-result', requestId, success: false, error: err.message }, peer)
+    sendToRelay({ type: 'resume-session-result', requestId, success: false, error: err.message })
   }
 }
 
 function handleListDir(requestId, dirPath) {
-  const peer = takePeer(requestId)
   try {
     const home = os.homedir()
     const resolved = (dirPath || '~').replace(/^~/, home)
     const abs = path.resolve(resolved)
     // Only allow listing under home directory
     if (!abs.startsWith(home)) {
-      sendToRelay({ type: 'list-dir-result', requestId, error: 'Access denied: directory outside home' }, peer)
+      sendToRelay({ type: 'list-dir-result', requestId, error: 'Access denied: directory outside home' })
       return
     }
     const entries = fs.readdirSync(abs, { withFileTypes: true })
       .filter(d => d.isDirectory())
       .map(d => ({ name: d.name, path: path.join(abs, d.name) }))
       .sort((a, b) => a.name.localeCompare(b.name))
-    sendToRelay({ type: 'list-dir-result', requestId, path: abs, entries }, peer)
+    sendToRelay({ type: 'list-dir-result', requestId, path: abs, entries })
   } catch (err) {
-    sendToRelay({ type: 'list-dir-result', requestId, error: err.message }, peer)
+    sendToRelay({ type: 'list-dir-result', requestId, error: err.message })
   }
 }
 

@@ -162,6 +162,8 @@ Page({
         wx.redirectTo({ url: '/pages/setup/setup' })
         return
       }
+      const relay = require('../../utils/relay')
+      relay.ensureAlive((msg) => this.onWsEvent(msg))
       this.loadSessions()
       this._loadProviders()
     }

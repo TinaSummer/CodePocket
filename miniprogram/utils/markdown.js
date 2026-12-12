@@ -3,8 +3,14 @@
  * Converts markdown text to structured segments for rendering
  */
 
+// Lightweight LRU cache so unchanged historical messages never re-run regex parsing
+const _mdCache = new Map()
+const MD_CACHE_MAX = 300
+
 function parseMarkdown(text) {
   if (!text) return []
+  const cached = _mdCache.get(text)
+  if (cached) return cached
   const segments = []
   const lines = text.split('\n')
   let i = 0
@@ -65,6 +71,10 @@ function parseMarkdown(text) {
     }
   }
 
+  if (_mdCache.size >= MD_CACHE_MAX) {
+    _mdCache.delete(_mdCache.keys().next().value)
+  }
+  _mdCache.set(text, segments)
   return segments
 }
 

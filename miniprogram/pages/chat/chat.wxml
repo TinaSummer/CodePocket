@@ -48,17 +48,36 @@
            AGENT message
            ═══════════════════════════════════ -->
       <view wx:if="{{item.role === 'agent'}}" class="msg-blocks">
-        <!-- Intermediate-process toggle: everything except the final text
-             block hides behind this row once the turn finishes -->
+        <!-- Process toggle: always clickable; while live & collapsed shows a compact
+             rolling 3-item ticker underneath so there is zero layout jump when done -->
         <view
-          wx:if="{{item.hasProcess && !(thinking && item.id === lastAgentId)}}"
-          class="proc-row"
+          wx:if="{{item.hasProcess}}"
+          class="proc-row {{thinking && item.id === lastAgentId ? 'live' : ''}}"
           catchtap="onToggleProcess"
           data-msg-id="{{item.id}}"
         >
-          <view class="proc-row-icon"></view>
-          <text class="proc-row-label">{{item.processOpen ? '收起中间过程' : '中间过程'}} · {{item.procCount}} 步</text>
+          <view class="proc-row-icon {{thinking && item.id === lastAgentId ? 'live' : ''}}"></view>
+          <text class="proc-row-label">{{item.processOpen ? '收起中间过程' : (thinking && item.id === lastAgentId ? '处理中' : '中间过程')}} · {{item.procCount}} 步</text>
           <text class="tool-chevron {{item.processOpen ? 'up' : 'down'}}"></text>
+        </view>
+
+        <!-- Compact rolling live feed (latest 3 steps / thoughts / narration while replying) -->
+        <view
+          wx:if="{{thinking && item.id === lastAgentId && !item.processOpen && item.liveItems.length > 0}}"
+          class="live-ticker"
+          catchtap="onToggleProcess"
+          data-msg-id="{{item.id}}"
+        >
+          <view wx:for="{{item.liveItems}}" wx:for-item="lv" wx:key="index" class="live-ticker-item">
+            <block wx:if="{{lv.kind === 'tool'}}">
+              <view class="tool-status-dot {{lv.state}}"></view>
+              <text class="live-ticker-tool">{{lv.name}}</text>
+              <text wx:if="{{lv.summary}}" class="live-ticker-summary">{{lv.summary}}</text>
+            </block>
+            <block wx:else>
+              <text class="live-ticker-text {{lv.kind === 'thinking' ? 'is-thinking' : ''}}">{{lv.text}}</text>
+            </block>
+          </view>
         </view>
 
         <view
@@ -66,7 +85,7 @@
           wx:for-item="block"
           wx:for-index="blockIdx"
           wx:key="blockIdx"
-          wx:if="{{!block._isProc || item.processOpen || (thinking && item.id === lastAgentId)}}"
+          wx:if="{{!block._isProc || item.processOpen}}"
         >
 
           <!-- ── Text block: markdown rendering ── -->
@@ -99,39 +118,42 @@
             </view>
           </view>
 
-          <!-- ── Thinking block: collapsible thought process ── -->
+          <!-- ── Thinking block: auto-expands latest thought while live, folds once turn completes ── -->
           <view wx:elif="{{block.type === 'thinking'}}" class="thinking-block">
             <view class="thinking-block-divider"></view>
             <view class="thinking-block-header" bindtap="onToggleThinking" data-msg-idx="{{index}}" data-block-idx="{{blockIdx}}">
-              <view class="thinking-block-arrow {{block.collapsed ? '' : 'expanded'}}"></view>
-              <text class="thinking-block-summary">Thought complete — {{block.summary}}</text>
+              <view wx:if="{{thinking && item.id === lastAgentId && block._isLatestThinking}}" class="thinking-live-dot"></view>
+              <view wx:else class="thinking-block-arrow {{block.collapsed ? '' : 'expanded'}}"></view>
+              <text class="thinking-block-summary">{{thinking && item.id === lastAgentId && block._isLatestThinking ? '思考过程' : ('思考过程 · ' + block.summary)}}</text>
             </view>
-            <view wx:if="{{!block.collapsed}}" class="thinking-block-body">
+            <view
+              wx:if="{{!block.collapsed || (thinking && item.id === lastAgentId && block._isLatestThinking && !block._userCollapsed)}}"
+              class="thinking-block-body {{thinking && item.id === lastAgentId && block._isLatestThinking ? 'live' : ''}}"
+            >
               <text user-select="{{true}}">{{block.text}}</text>
             </view>
             <view class="thinking-block-divider"></view>
           </view>
 
-          <!-- ── Tool group: aggregated "View Steps" ── -->
+          <!-- ── Tool group: aggregated steps (shows recent live feed while running) ── -->
           <view wx:elif="{{block.type === 'tool-group'}}" class="tool-group">
             <view class="tool-group-header" bindtap="onToggleToolGroup" data-msg-idx="{{index}}" data-block-idx="{{blockIdx}}">
               <view class="tool-group-icon">
                 <text>{{block.tools.length}}</text>
               </view>
-              <text class="tool-group-label">View Steps</text>
+              <text class="tool-group-label">执行步骤</text>
               <text class="tool-chevron {{block.expanded ? 'up' : 'down'}}"></text>
             </view>
-            <!-- Collapsed: show only the currently-running tool, updating in
-                 place at a fixed spot instead of stacking every step -->
+            <!-- Collapsed: while live, show recent steps + running tool; otherwise only running -->
             <block wx:if="{{!block.expanded}}">
               <view
                 wx:for="{{block.tools}}"
                 wx:for-item="tool"
                 wx:key="toolId"
-                wx:if="{{tool.state === 'running'}}"
+                wx:if="{{tool.state === 'running' || (thinking && item.id === lastAgentId && tool._showLive)}}"
                 class="tool-group-item tool-group-live"
               >
-                <view class="tool-status-dot running"></view>
+                <view class="tool-status-dot {{tool.state}}"></view>
                 <text class="tool-name">{{tool.name}}</text>
                 <text wx:if="{{tool.paramSummary}}" class="tool-param-summary">{{tool.paramSummary}}</text>
               </view>
@@ -269,17 +291,18 @@
            ═══════════════════════════════════ -->
       <view wx:else class="msg-bubble-wrapper">
         <!-- Image attachments -->
-        <view wx:if="{{item.attachments.length > 0}}" class="msg-attachments">
+        <view wx:if="{{item.attachments.length > 0}}" class="msg-attachments {{item.attachments.length > 1 ? 'multi' : ''}}">
           <image
-            wx:for="{{item.attachments}}" wx:for-item="att" wx:key="index"
+            wx:for="{{item.attachments}}" wx:for-item="att" wx:for-index="attIdx" wx:key="attIdx"
             src="{{att.previewUrl || att.path}}"
-            mode="widthFit"
+            mode="widthFix"
             class="msg-image"
             bindtap="onPreviewImage"
             data-url="{{att.previewUrl || att.path}}"
+            data-msg-id="{{item.id}}"
           />
         </view>
-        <view class="msg-bubble">
+        <view wx:if="{{item.text || !item.attachments || item.attachments.length === 0}}" class="msg-bubble">
           <text user-select="{{true}}">{{item.text}}</text>
         </view>
       </view>
@@ -310,15 +333,28 @@
       <text class="compact-text">压缩中{{compactProgress ? ' ' + compactProgress + '%' : '...'}}</text>
     </view>
 
-    <view id="bottom-anchor" style="height: 120rpx;"></view>
+    <view id="bottom-anchor" style="height: calc({{showActionMenu ? 380 : 200}}rpx + env(safe-area-inset-bottom));"></view>
   </scroll-view>
 
   <!-- ═══════════════════════════════════
        Input bar — textarea + inline button, expandable actions
        ═══════════════════════════════════ -->
-  <!-- Input bar (shifts up when action panel open) -->
-  <view wx:if="{{!selecting}}" class="input-area" style="transform: translateY({{showActionMenu ? '-160rpx' : '0'}})">
-    <view class="input-bar">
+  <!-- Input area (image preview + input bar + action panel in one flex column so nothing clips) -->
+  <view wx:if="{{!selecting}}" class="input-area">
+    <!-- Selected images preview strip (above input bar) -->
+    <scroll-view wx:if="{{selectedImages.length > 0}}" scroll-x class="image-preview-bar">
+      <view class="preview-list">
+        <view wx:for="{{selectedImages}}" wx:key="path" class="preview-item">
+          <image src="{{item.path}}" mode="aspectFill" class="preview-thumb" bindtap="onPreviewImage" data-url="{{item.path}}" data-from="selected" />
+          <view class="preview-remove" catchtap="onRemoveImage" data-index="{{index}}">×</view>
+        </view>
+        <view wx:if="{{selectedImages.length < 9 && caps.attachments}}" class="preview-add" bindtap="onChooseImage">
+          <text>+</text>
+        </view>
+      </view>
+    </scroll-view>
+
+    <view class="input-bar {{showActionMenu ? 'panel-open' : ''}}">
       <!-- YOLO toggle (hidden for agents without a permission-mode API) -->
       <view wx:if="{{caps.permissionMode}}" class="yolo-btn {{yoloMode ? 'active' : ''}}" bindtap="onToggleYolo">
         <text class="yolo-label">Y</text>
@@ -335,39 +371,40 @@
         maxlength="-1"
         cursor-spacing="20"
       />
-      <!-- Abort / Send / Expand button -->
+      <!-- Expand (+) button stays available even after typing text -->
+      <view wx:if="{{!((thinking || sending) && caps.stop)}}" class="bar-btn expand-btn {{showActionMenu ? 'active' : ''}}" bindtap="onToggleActionMenu">
+        <text>+</text>
+      </view>
+      <!-- Abort / Send button -->
       <view wx:if="{{(thinking || sending) && caps.stop}}" class="bar-btn abort-btn {{aborting ? 'loading' : ''}}" bindtap="onAbort">
         <view class="abort-icon"></view>
       </view>
-      <view wx:elif="{{inputText.length > 0}}" class="bar-btn send-btn {{sending ? 'disabled' : ''}}" bindtap="onSend">
+      <view wx:elif="{{inputText.length > 0 || selectedImages.length > 0}}" class="bar-btn send-btn {{sending ? 'disabled' : ''}}" bindtap="onSend">
         <view class="send-arrow"></view>
       </view>
-      <view wx:else class="bar-btn expand-btn {{showActionMenu ? 'active' : ''}}" bindtap="onToggleActionMenu">
-        <text>+</text>
-      </view>
     </view>
-  </view>
 
-  <!-- Action panel (fixed at bottom, separate from input bar) -->
-  <view wx:if="{{showActionMenu && !selecting}}" class="action-panel-fixed">
-    <view class="action-row">
-      <view wx:if="{{caps.attachments}}" class="action-item" bindtap="onChooseImage">
-        <view class="action-icon-circle action-icon-image">
-          <view class="aicon-img"></view>
+    <!-- Action panel (stacked directly below input bar in normal flow) -->
+    <view wx:if="{{showActionMenu}}" class="action-panel-fixed">
+      <view class="action-row">
+        <view wx:if="{{caps.attachments}}" class="action-item" bindtap="onChooseImage">
+          <view class="action-icon-circle action-icon-image">
+            <view class="aicon-img"></view>
+          </view>
+          <text class="action-text">图片</text>
         </view>
-        <text class="action-text">图片</text>
-      </view>
-      <view class="action-item" bindtap="onShowShortcuts">
-        <view class="action-icon-circle action-icon-shortcut">
-          <view class="aicon-zap"></view>
+        <view class="action-item" bindtap="onShowShortcuts">
+          <view class="action-icon-circle action-icon-shortcut">
+            <view class="aicon-zap"></view>
+          </view>
+          <text class="action-text">指令</text>
         </view>
-        <text class="action-text">指令</text>
-      </view>
-      <view class="action-item" bindtap="onExportChat">
-        <view class="action-icon-circle action-icon-export">
-          <view class="aicon-share"></view>
+        <view class="action-item" bindtap="onExportChat">
+          <view class="action-icon-circle action-icon-export">
+            <view class="aicon-share"></view>
+          </view>
+          <text class="action-text">分享</text>
         </view>
-        <text class="action-text">分享</text>
       </view>
     </view>
   </view>
@@ -411,12 +448,6 @@
         </view>
       </block>
     </view>
-  </view>
-
-  <!-- Selected image preview (above input bar) -->
-  <view wx:if="{{selectedImage}}" class="image-preview-bar">
-    <image src="{{selectedImage.path}}" mode="aspectFit" class="preview-thumb" />
-    <view class="preview-remove" bindtap="onRemoveImage">×</view>
   </view>
 
   <!-- Phone action confirmation modal -->

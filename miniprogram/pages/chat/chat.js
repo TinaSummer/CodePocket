@@ -7,8 +7,9 @@
  *   - { type: 'permission', requestId, tool, input, questions, selectedAnswers }
  */
 
-const { createParser, formatTime, isObject, generateId, unwrapEnvelope } = require('../../utils/message-parser')
+const { createParser, formatTime, isObject, generateId, unwrapEnvelope, extractToolResultText } = require('../../utils/message-parser')
 const { PROVIDERS, DEFAULT_CAPS, providerOf, capsOf, kindLabel } = require('../../utils/providers')
+const imageCache = require('../../utils/image-cache')
 
 // Create a parser instance for this page
 const parser = createParser()
@@ -37,6 +38,100 @@ function readFileAsBase64(filePath) {
   })
 }
 
+const IMAGE_MAX_DIMENSION = 1600
+const IMAGE_COMPRESS_THRESHOLD = 200 * 1024 // 200 KB
+const IMAGE_SECOND_PASS_THRESHOLD = 400 * 1024 // 400 KB
+
+function getImageInfoAsync(src) {
+  return new Promise((resolve) => {
+    wx.getImageInfo({
+      src,
+      success: (res) => resolve(res),
+      fail: () => resolve(null),
+    })
+  })
+}
+
+function getFileSizeAsync(filePath) {
+  return new Promise((resolve) => {
+    try {
+      wx.getFileSystemManager().getFileInfo({
+        filePath,
+        success: (res) => resolve(res.size || 0),
+        fail: () => resolve(0),
+      })
+    } catch {
+      resolve(0)
+    }
+  })
+}
+
+function compressImageAsync(opts) {
+  return new Promise((resolve, reject) => {
+    wx.compressImage({
+      ...opts,
+      success: (res) => resolve(res.tempFilePath),
+      fail: reject,
+    })
+  })
+}
+
+// Compress large images before base64-encoding over WebSocket to avoid head-of-line blocking
+async function compressImageIfNeeded(filePath, origSize = 0) {
+  let size = origSize || await getFileSizeAsync(filePath)
+  const info = await getImageInfoAsync(filePath)
+  const width = info ? info.width : 0
+  const height = info ? info.height : 0
+  const maxDim = Math.max(width, height)
+
+  const needsResize = maxDim > IMAGE_MAX_DIMENSION
+  const needsCompress = needsResize || size > IMAGE_COMPRESS_THRESHOLD || size === 0
+  if (!needsCompress) {
+    return { path: filePath, size }
+  }
+
+  const opts = { src: filePath, quality: 75 }
+  if (needsResize) {
+    if (width >= height) opts.compressedWidth = IMAGE_MAX_DIMENSION
+    else opts.compressedHeight = IMAGE_MAX_DIMENSION
+  }
+
+  try {
+    let outPath = await compressImageAsync(opts)
+    let outSize = await getFileSizeAsync(outPath)
+    // Second pass with lower quality if still large (e.g. tall screenshots)
+    if (outSize > IMAGE_SECOND_PASS_THRESHOLD) {
+      try {
+        const secondPath = await compressImageAsync({ src: outPath, quality: 55 })
+        const secondSize = await getFileSizeAsync(secondPath)
+        if (!secondSize || secondSize < outSize) {
+          outPath = secondPath
+          outSize = secondSize || outSize
+        }
+      } catch {
+        // Keep first-pass result
+      }
+    }
+    // Only use compressed version if it is actually smaller (or original size was unknown)
+    if (size > 0 && outSize > 0 && outSize >= size && !needsResize) {
+      return { path: filePath, size }
+    }
+    return { path: outPath, size: outSize || size }
+  } catch (err) {
+    console.warn('[chat] compressImage failed, using original', err)
+    return { path: filePath, size }
+  }
+}
+
+function detectImageType(filePath) {
+  const m = String(filePath || '').match(/\.([a-zA-Z0-9]+)(?:\?|$)/)
+  const ext = m ? m[1].toLowerCase() : 'jpg'
+  if (ext === 'png') return { ext: 'png', mimeType: 'image/png' }
+  if (ext === 'webp') return { ext: 'webp', mimeType: 'image/webp' }
+  if (ext === 'gif') return { ext: 'gif', mimeType: 'image/gif' }
+  return { ext: 'jpg', mimeType: 'image/jpeg' }
+}
+
 function isImageExt(ext) {
   return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'].includes(ext)
 }
@@ -63,7 +158,7 @@ Page({
     lastAgentId: '', // live agent message id (streaming display)
     aborting: false,
     uploading: false,
-    selectedImage: null, // { path, base64 }
+    selectedImages: [], // [{ path, base64, size }]
     remoteControlled: false,
     yoloMode: false,
     queuedCount: 0,
@@ -97,22 +192,84 @@ Page({
   _hasMoreMessages: false,
   _nextBeforeSeq: null,
   _loadingMore: false,
+  _lastSeq: 0,
+  _detailTimer: null,
+  _saveCacheTimer: null,
+
+  _msgEqual(a, b) {
+    if (a === b) return true
+    if (!a || !b) return false
+    if (a.id !== b.id || a.role !== b.role || a._hidden !== b._hidden) return false
+    if (a.text !== b.text || a.hasProcess !== b.hasProcess || a.procCount !== b.procCount || a.processOpen !== b.processOpen) return false
+    const al = a.liveItems || [], bl = b.liveItems || []
+    if (al.length !== bl.length) return false
+    for (let i = 0; i < al.length; i++) {
+      if (al[i].kind !== bl[i].kind || al[i].state !== bl[i].state || al[i].name !== bl[i].name ||
+          al[i].summary !== bl[i].summary || al[i].text !== bl[i].text) return false
+    }
+    const aa = a.attachments || [], ba = b.attachments || []
+    if (aa.length !== ba.length) return false
+    for (let i = 0; i < aa.length; i++) {
+      if ((aa[i] && aa[i].previewUrl) !== (ba[i] && ba[i].previewUrl)) return false
+    }
+    const ab = a.blocks || [], bb = b.blocks || []
+    if (ab.length !== bb.length) return false
+    for (let i = 0; i < ab.length; i++) {
+      const x = ab[i], y = bb[i]
+      if (x.type !== y.type || x.state !== y.state || x.text !== y.text ||
+          x.expanded !== y.expanded || x._isProc !== y._isProc ||
+          x._isLatestThinking !== y._isLatestThinking ||
+          x.resultDisplay !== y.resultDisplay || x.hidden !== y.hidden) return false
+      if (x.type === 'tool-group') {
+        const xt = x.tools || [], yt = y.tools || []
+        if (xt.length !== yt.length) return false
+        for (let j = 0; j < xt.length; j++) {
+          if (xt[j].toolId !== yt[j].toolId || xt[j].state !== yt[j].state ||
+              xt[j].expanded !== yt[j].expanded || xt[j]._showLive !== yt[j]._showLive ||
+              xt[j].resultDisplay !== yt[j].resultDisplay) return false
+        }
+      }
+    }
+    return true
+  },
+
+  /**
+   * Commit a new messages array using minimal path-level setData when the
+   * prefix is stable (avoids re-serializing 50 historical messages on every update).
+   */
+  _commitMessages(nextMessages, extraData = {}) {
+    const prev = this.data.messages || []
+    const next = nextMessages || []
+    let canPatch = next.length >= prev.length
+    if (canPatch) {
+      for (let i = 0; i < prev.length; i++) {
+        if (!prev[i] || !next[i] || prev[i].id !== next[i].id) {
+          canPatch = false
+          break
+        }
+      }
+    }
+    if (!canPatch) {
+      this.setData({ messages: next, ...extraData })
+      return
+    }
+    const patch = { ...extraData }
+    let hasMsgPatch = false
+    for (let i = 0; i < next.length; i++) {
+      if (i >= prev.length || !this._msgEqual(prev[i], next[i])) {
+        patch[`messages[${i}]`] = next[i]
+        hasMsgPatch = true
+      }
+    }
+    if (hasMsgPatch || Object.keys(extraData).length > 0) {
+      this.setData(patch)
+    }
+  },
 
   _messagesChanged(prev, next) {
-    // Quick check: compare last message text/id
-    const pLast = prev[prev.length - 1]
-    const nLast = next[next.length - 1]
-    if (!pLast || !nLast) return true
-    // Different ID means new message arrived
-    if (pLast.id !== nLast.id) return true
-    // Same last message — check if any block state changed (tool state, text content)
-    const pBlocks = pLast.blocks || []
-    const nBlocks = nLast.blocks || []
-    if (pBlocks.length !== nBlocks.length) return true
-    for (let i = 0; i < nBlocks.length; i++) {
-      if (pBlocks[i].state !== nBlocks[i].state) return true
-      if (pBlocks[i].text !== nBlocks[i].text) return true
-      if (pBlocks[i].expanded !== nBlocks[i].expanded) return true
+    if (prev.length !== next.length) return true
+    for (let i = next.length - 1; i >= 0; i--) {
+      if (!this._msgEqual(prev[i], next[i])) return true
     }
     return false
   },
@@ -213,8 +370,12 @@ Page({
       relay.autoConnect((msg) => this.onWsEvent(msg))
     }
     relay.onPhoneAction((msg) => this.onPhoneAction(msg))
+    // Clean up expired (>7 days) local cached images in background
+    imageCache.cleanupExpiredImages()
+
     // Restore from cache first, then refresh in background
     this._restoreCache()
+    this._skipFirstShowLoad = true
     this.loadMessages()
 
     // Measure scroll viewport height for near-bottom detection
@@ -243,19 +404,30 @@ Page({
     if (app.chatImage) {
       const path = app.chatImage
       delete app.chatImage
-      readFileAsBase64(path).then((base64) => {
-        this.setData({
-          selectedImage: { path, base64, size: 0 },
+      compressImageIfNeeded(path, 0)
+        .then((compressed) => readFileAsBase64(compressed.path).then((base64) => ({ compressed, base64 })))
+        .then(({ compressed, base64 }) => {
+          const cur = this.data.selectedImages || []
+          if (cur.length >= 9) return
+          this.setData({
+            selectedImages: [...cur, { path: compressed.path, base64, size: compressed.size || 0 }],
+          })
         })
-      }).catch(() => {})
+        .catch(() => {})
     }
 
-    relay.autoConnect((msg) => this.onWsEvent(msg))
+    relay.ensureAlive((msg) => this.onWsEvent(msg))
     relay.onPhoneAction((msg) => this.onPhoneAction(msg))
     // Re-measure viewport — keyboard show/hide during previous session
     // invalidates the cached height and misfires near-bottom detection
     this._measureViewport()
-    if (relay.isConnected()) this.loadMessages()
+    // WeChat invokes onShow immediately after onLoad — don't fire a duplicate
+    // 50-message reload on page entry; only reload when returning from background/subpage.
+    if (this._skipFirstShowLoad) {
+      this._skipFirstShowLoad = false
+    } else if (relay.isReady()) {
+      this.loadMessages()
+    }
   },
 
   onHide() {
@@ -270,7 +442,10 @@ Page({
     const key = `draft_${this.data.sessionId}`
     if (text) wx.setStorageSync(key, text)
     else wx.removeStorageSync(key)
+    this.stopThinkingTimer()
     if (this._reloadTimer) { clearTimeout(this._reloadTimer); this._reloadTimer = null }
+    if (this._detailTimer) { clearTimeout(this._detailTimer); this._detailTimer = null }
+    if (this._saveCacheTimer) { clearTimeout(this._saveCacheTimer); this._saveCacheTimer = null }
   },
 
   /**
@@ -288,14 +463,24 @@ Page({
       return
     }
     this._loadingMessages = true
+    this._lastReloadAt = Date.now()
     const relay = require('../../utils/relay')
     try {
-      const data = await relay.getMessages(this.data.sessionId)
+      const [data, detailResult] = await Promise.all([
+        relay.getMessages(this.data.sessionId),
+        relay.getSessionDetail(this.data.sessionId).catch(() => null),
+      ])
       // Empty/undecryptable response — keep current view, don't wipe messages
       if (!data || !Array.isArray(data.messages)) return
       const raw = data.messages
       this._hasMoreMessages = !!data.page?.hasMore
       this._nextBeforeSeq = data.page?.nextBeforeSeq || null
+      // Track highest seq for 0-RTT SSE gap detection
+      let maxSeq = this._lastSeq || 0
+      for (const m of raw) {
+        if (typeof m.seq === 'number' && m.seq > maxSeq) maxSeq = m.seq
+      }
+      this._lastSeq = maxSeq
       // Reset tool-call tracking before batch parse
       parser.reset()
 
@@ -306,6 +491,7 @@ Page({
       // preserving expanded state from current rendered messages
       const prevState = parser.captureExpandState(this.data.messages)
       const merged = parser.mergeToolCallMessages(messages, prevState)
+      imageCache.enrichMessagesWithLocalImages(merged)
       this._applyProcessFlags(merged)
 
       // Detect queued messages (user messages with invokedAt === null)
@@ -319,9 +505,9 @@ Page({
 
       // Fetch pending permissions + remote state from session detail
       let remoteControlled = false
-      let sessionDetail = null
+      let sessionDetail = detailResult
       try {
-        sessionDetail = await relay.getSessionDetail(this.data.sessionId)
+        if (!sessionDetail) throw new Error('no detail')
         const agentState = sessionDetail.session?.agentState || {}
         const requests = agentState.requests || {}
         const pendingKeys = Object.keys(requests)
@@ -401,7 +587,7 @@ Page({
           this.setData({ remoteControlled, queuedCount })
         }
       } else if (changed || remoteControlled !== this.data.remoteControlled || queuedCount !== this.data.queuedCount) {
-        this.setData({ messages: merged, remoteControlled, queuedCount, lastAgentId: this._lastAgentId || '' })
+        this._commitMessages(merged, { remoteControlled, queuedCount, lastAgentId: this._lastAgentId || '' })
         this._saveCache(merged)
       }
       if (this._isNearBottom) {
@@ -477,7 +663,8 @@ Page({
   },
 
   async loadMoreMessages() {
-    if (this._loadingMore || !this._hasMoreMessages || !this._nextBeforeSeq) return
+    if (this._loadingMore || this._loadingMessages || !this._hasMoreMessages || !this._nextBeforeSeq) return
+    if (Date.now() - (this._lastReloadAt || 0) < 2500) return
     this._loadingMore = true
     this.setData({ loadingMore: true })
 
@@ -509,6 +696,7 @@ Page({
       const allRaw = olderMessages
       const prevState = parser.captureExpandState(this.data.messages)
       const merged = parser.mergeToolCallMessages(allRaw, prevState)
+      imageCache.enrichMessagesWithLocalImages(merged)
 
       // Append current messages (re-parsed with fresh parser state)
       const currentParsed = this.data.messages.map(m => ({ ...m }))
@@ -550,6 +738,7 @@ Page({
       if (cached && cached.messages && cached.messages.length > 0) {
         this._hasMoreMessages = cached.hasMore || false
         this._nextBeforeSeq = cached.nextBeforeSeq || null
+        imageCache.enrichMessagesWithLocalImages(cached.messages)
         this._applyProcessFlags(cached.messages)
         this.setData({ messages: cached.messages, lastAgentId: this._lastAgentId || '' })
         this.scrollToBottom()
@@ -559,39 +748,278 @@ Page({
 
   _saveCache(messages) {
     try {
-      wx.setStorageSync(this._cacheKey(), {
-        messages,
-        hasMore: this._hasMoreMessages,
-        nextBeforeSeq: this._nextBeforeSeq,
-        savedAt: Date.now(),
+      wx.setStorage({
+        key: this._cacheKey(),
+        data: {
+          messages,
+          hasMore: this._hasMoreMessages,
+          nextBeforeSeq: this._nextBeforeSeq,
+          savedAt: Date.now(),
+        },
       })
     } catch {}
   },
 
-  // ── WebSocket events ──
+  _scheduleSaveCache() {
+    if (this._saveCacheTimer) clearTimeout(this._saveCacheTimer)
+    this._saveCacheTimer = setTimeout(() => {
+      this._saveCacheTimer = null
+      this._saveCache(this.data.messages || [])
+    }, 500)
+  },
 
-  // Debounce: hub bursts 2-4 message-received events per reply (and with
-  // multi-device E2E fan-out each event arrives once per paired device),
-  // collapse rapid events into a single loadMessages() call.
-  _scheduleReload() {
+  // ── WebSocket events (0-RTT direct SSE consumption + lightweight session detail) ──
+
+  _scheduleReload(delayMs = 300) {
     if (this._reloadTimer) clearTimeout(this._reloadTimer)
     this._reloadTimer = setTimeout(() => {
       this._reloadTimer = null
       this.loadMessages()
-    }, 1000)
+    }, delayMs)
+  },
+
+  // Lightweight GET /sessions/:id (~1KB) for pending permissions & remote state
+  // without re-downloading 50 messages.
+  _scheduleSessionDetailRefresh(delayMs = 250) {
+    if (this._detailTimer) clearTimeout(this._detailTimer)
+    this._detailTimer = setTimeout(() => {
+      this._detailTimer = null
+      this._refreshSessionDetail()
+    }, delayMs)
+  },
+
+  async _refreshSessionDetail() {
+    const relay = require('../../utils/relay')
+    try {
+      const detail = await relay.getSessionDetail(this.data.sessionId)
+      if (!detail || !detail.session) return
+      const sess = detail.session
+      const agentState = sess.agentState || {}
+      const requests = agentState.requests || {}
+      const pendingKeys = Object.keys(requests)
+      const remoteControlled = !!agentState.controlledByUser
+
+      // Auto-approve in YOLO mode
+      if (pendingKeys.length > 0 && this.data.yoloMode) {
+        for (const reqId of pendingKeys) {
+          try { await relay.approvePermission(this.data.sessionId, reqId) } catch {}
+        }
+        this._scheduleSessionDetailRefresh(400)
+        return
+      }
+
+      const list = (this.data.messages || []).filter((m) => m && m.id !== 'pending-perms')
+      if (pendingKeys.length > 0) {
+        const permBlocks = pendingKeys.map((reqId) => {
+          const req = requests[reqId]
+          return {
+            type: 'permission',
+            requestId: reqId,
+            tool: req.tool || '',
+            input: typeof req.arguments === 'string' ? req.arguments : JSON.stringify(req.arguments || ''),
+            kind: req.kind || '',
+            kindLabel: kindLabel(req.kind),
+            questions: [],
+            selectedAnswers: {},
+          }
+        })
+        list.push({ id: 'pending-perms', role: 'agent', timeStr: '', blocks: permBlocks })
+      }
+
+      const extra = {}
+      if (remoteControlled !== this.data.remoteControlled) extra.remoteControlled = remoteControlled
+      this._commitMessages(list, extra)
+
+      if (!this.data.aborting && !this._aborted && sess.thinking != null) {
+        const isActive = !!sess.thinking
+        if (isActive && !this.data.thinking) {
+          this.setData({ thinking: true, thinkingSeconds: 0 })
+          this.startThinkingTimer()
+        } else if (!isActive && this.data.thinking) {
+          this.stopThinkingTimer()
+          this.setData({ thinking: false })
+          this._scheduleSaveCache()
+        }
+      }
+      if (pendingKeys.length > 0 && this._isNearBottom) this.scrollToBottom(false)
+    } catch {}
+  },
+
+  /**
+   * Consume a Hub `message-received` SSE payload directly at 0-RTT (no GET round-trip)
+   * and patch only the affected message index via path-level setData.
+   */
+  _applyIncomingMessage(rawMsg) {
+    if (!rawMsg || !rawMsg.id) return
+
+    // Sequence continuity check — Hub occasionally advances seq by 1-2 for internal
+    // rows (e.g. ready events), so only treat larger jumps (>5) as a real missed-frame gap.
+    if (typeof rawMsg.seq === 'number') {
+      if (this._lastSeq && rawMsg.seq > this._lastSeq + 5) {
+        this._scheduleReload(250)
+      }
+      if (!this._lastSeq || rawMsg.seq > this._lastSeq) {
+        this._lastSeq = rawMsg.seq
+      }
+    }
+
+    const cur = this.data.messages || []
+    // Dedup if already present
+    for (let i = cur.length - 1; i >= Math.max(0, cur.length - 15); i--) {
+      if (cur[i] && cur[i].id === rawMsg.id) return
+    }
+
+    const parsed = parser.parseMessage(rawMsg)
+
+    // Case 1: tool_result carrier (parseMessage returns null) — update matching tool block in place
+    if (!parsed) {
+      const unwrapped = unwrapEnvelope(rawMsg)
+      const data = unwrapped && unwrapped.content && unwrapped.content.data
+      const contentArr = data && data.type === 'user' && data.message && Array.isArray(data.message.content)
+        ? data.message.content
+        : null
+      if (!contentArr) return
+      const patch = {}
+      let patched = false
+      for (const blk of contentArr) {
+        if (!isObject(blk) || blk.type !== 'tool_result' || !blk.tool_use_id) continue
+        const targetId = blk.tool_use_id
+        const resultDisplay = extractToolResultText(blk.content)
+        const isError = !!blk.is_error
+        outer: for (let mi = cur.length - 1; mi >= 0; mi--) {
+          const m = cur[mi]
+          if (!m || !m.blocks) continue
+          for (let bi = m.blocks.length - 1; bi >= 0; bi--) {
+            const b = m.blocks[bi]
+            if (b.type === 'permission' && b.toolId === targetId) {
+              patch[`messages[${mi}].blocks[${bi}].hidden`] = true
+              patched = true
+              break outer
+            }
+            if (b.type === 'tool-call' && b.toolId === targetId) {
+              patch[`messages[${mi}].blocks[${bi}].state`] = 'completed'
+              patch[`messages[${mi}].blocks[${bi}].resultDisplay`] = resultDisplay
+              patch[`messages[${mi}].blocks[${bi}].isError`] = isError
+              patched = true
+              if (Array.isArray(m.liveItems)) {
+                m.liveItems.forEach((lv, li) => {
+                  if (lv.toolId === targetId) patch[`messages[${mi}].liveItems[${li}].state`] = 'completed'
+                })
+              }
+              break outer
+            }
+            if (b.type === 'tool-group' && Array.isArray(b.tools)) {
+              for (let ti = b.tools.length - 1; ti >= 0; ti--) {
+                if (b.tools[ti].toolId === targetId) {
+                  patch[`messages[${mi}].blocks[${bi}].tools[${ti}].state`] = 'completed'
+                  patch[`messages[${mi}].blocks[${bi}].tools[${ti}].resultDisplay`] = resultDisplay
+                  patch[`messages[${mi}].blocks[${bi}].tools[${ti}].isError`] = isError
+                  patched = true
+                  if (Array.isArray(m.liveItems)) {
+                    m.liveItems.forEach((lv, li) => {
+                      if (lv.toolId === targetId) patch[`messages[${mi}].liveItems[${li}].state`] = 'completed'
+                    })
+                  }
+                  break outer
+                }
+              }
+            }
+          }
+        }
+      }
+      if (patched) {
+        this.setData(patch)
+        this._scheduleSaveCache()
+      }
+      return
+    }
+
+    // Case 2: user message echo — replace optimistic local_* bubble or append
+    if (parsed.role === 'user') {
+      imageCache.enrichMessagesWithLocalImages([parsed])
+      const lastIdx = cur.length - 1
+      const last = cur[lastIdx]
+      if (last && last.role === 'user' && String(last.id || '').startsWith('local_') && last.text === parsed.text) {
+        if ((!parsed.attachments || parsed.attachments.length === 0) && last.attachments && last.attachments.length > 0) {
+          parsed.attachments = last.attachments
+        }
+        this.setData({ [`messages[${lastIdx}]`]: parsed })
+      } else {
+        this.setData({ [`messages[${cur.length}]`]: parsed, lastAgentId: '' })
+      }
+      if (this._isNearBottom) this.scrollToBottom(false)
+      this._scheduleSaveCache()
+      return
+    }
+
+    // Case 3: agent message (text / thinking / tool-call / permission)
+    const list = cur.map((m) => (m ? { ...m, blocks: m.blocks ? m.blocks.slice() : m.blocks } : m))
+    let pendingPerms = null
+    if (list.length > 0 && list[list.length - 1] && list[list.length - 1].id === 'pending-perms') {
+      pendingPerms = list.pop()
+    }
+
+    // Merge consecutive tool-call-only messages in the same turn into a tool-group
+    const isToolOnly = parsed.blocks && parsed.blocks.length > 0 && parsed.blocks.every((b) => b.type === 'tool-call')
+    let mergedIntoPrev = false
+    if (isToolOnly && list.length > 0) {
+      const prev = list[list.length - 1]
+      if (prev && prev.role === 'agent' && prev.blocks && prev.blocks.length > 0) {
+        const lastBlk = prev.blocks[prev.blocks.length - 1]
+        if (lastBlk.type === 'tool-group') {
+          prev.blocks[prev.blocks.length - 1] = {
+            ...lastBlk,
+            tools: [...lastBlk.tools, ...parsed.blocks],
+          }
+          mergedIntoPrev = true
+        } else if (lastBlk.type === 'tool-call') {
+          prev.blocks[prev.blocks.length - 1] = {
+            type: 'tool-group',
+            tools: [lastBlk, ...parsed.blocks],
+            expanded: false,
+          }
+          mergedIntoPrev = true
+        }
+      }
+    }
+    if (!mergedIntoPrev) {
+      list.push(parsed)
+    }
+
+    this._applyProcessFlags(list)
+    if (pendingPerms) list.push(pendingPerms)
+
+    const extra = { lastAgentId: this._lastAgentId || '' }
+    if (!this.data.aborting && !this._aborted && !this.data.thinking) {
+      // Agent is actively emitting thinking or running tools — keep live process open
+      const isLiveWork = parsed.blocks && parsed.blocks.some(
+        (b) => b.type === 'thinking' || (b.type === 'tool-call' && b.state === 'running')
+      )
+      if (isLiveWork) {
+        extra.thinking = true
+        extra.thinkingSeconds = 0
+        this.startThinkingTimer()
+      }
+    }
+    this._commitMessages(list, extra)
+    if (this._isNearBottom) this.scrollToBottom(false)
+    this._scheduleSaveCache()
   },
 
   onWsEvent(msg) {
+    // Reconnected / paired — catch up anything missed while offline
+    if (msg.type === 'paired') {
+      this.loadMessages()
+      return
+    }
     if (msg.type !== 'sse-event') return
-    // Encrypted for another device (multi-device fan-out) — we can't read it,
-    // but it's still a "something changed" signal, so refresh anyway.
     if (!msg.event) {
-      this._scheduleReload()
+      this._scheduleReload(300)
       return
     }
     const evt = msg.event
 
-    // Only reload for events related to current session
+    // Only react to events for the current session
     const sid = this.data.sessionId
     if (evt.sessionId && evt.sessionId !== sid) return
 
@@ -602,11 +1030,58 @@ Page({
       } else {
         this.setData({ compacting: true })
       }
-    } else if (evt.type === 'message-received' || evt.type === 'messages' ||
-        evt.type === 'message' || evt.type === 'messages-consumed' ||
-        evt.type === 'messages-invalidated' || evt.type === 'session-updated') {
-      this._scheduleReload()
+      return
+    }
+
+    if (this.data.compacting) {
       this.setData({ compacting: false, compactProgress: 0 })
+    }
+
+    // 0-RTT direct push: Hub message-received carries the full message payload
+    if (evt.type === 'message-received' && evt.message) {
+      this._applyIncomingMessage(evt.message)
+      return
+    }
+
+    // Session state update (thinking / permissions / non-hub agents)
+    if (evt.type === 'session-updated') {
+      const isExternalAgent = sid.startsWith('codex:') || sid.startsWith('zcode:')
+      if (isExternalAgent || !evt.sessionId) {
+        this._scheduleReload(300)
+        return
+      }
+      let thinkingChanged = false
+      if (evt.data && typeof evt.data.thinking === 'boolean' && !this.data.aborting && !this._aborted) {
+        if (evt.data.thinking && !this.data.thinking) {
+          thinkingChanged = true
+          this.setData({ thinking: true, thinkingSeconds: 0 })
+          this.startThinkingTimer()
+        } else if (!evt.data.thinking && this.data.thinking) {
+          thinkingChanged = true
+          this.stopThinkingTimer()
+          this.setData({ thinking: false })
+          this._scheduleSaveCache()
+        }
+      }
+      // Hub emits a 10s activeAt heartbeat via session-updated while running.
+      // Skip polling GET /sessions/:id on pure unchanged heartbeats; always refresh
+      // when thinking flips or when evt.data is a non-heartbeat update (e.g. permissions).
+      const isPureHeartbeat = !!(evt.data && evt.data.activeAt && typeof evt.data.thinking === 'boolean' && !thinkingChanged)
+      if (!isPureHeartbeat) {
+        this._scheduleSessionDetailRefresh(250)
+      }
+      return
+    }
+
+    // messages-consumed only means the runner dequeued a pending user message —
+    // no new message was added, so just clear the queue badge instead of pulling 50 msgs.
+    if (evt.type === 'messages-consumed') {
+      if (this.data.queuedCount > 0) this.setData({ queuedCount: 0 })
+      return
+    }
+
+    if (evt.type === 'messages' || evt.type === 'message' || evt.type === 'messages-invalidated') {
+      this._scheduleReload(250)
     }
   },
 
@@ -621,29 +1096,31 @@ Page({
    */
   async onSend() {
     const text = this.data.inputText.trim()
-    const selectedImage = this.data.selectedImage // capture before clearing
-    if ((!text && !selectedImage) || this.data.sending) return
+    const selectedImages = this.data.selectedImages || [] // capture before clearing
+    if ((!text && selectedImages.length === 0) || this.data.sending) return
 
     const relay = require('../../utils/relay')
-    const displayText = text || '(image)'
+    const localMsgId = `local_${Date.now()}`
     const userMsg = {
-      id: `local_${Date.now()}`,
+      id: localMsgId,
       role: 'user',
-      text: displayText,
+      text,
       timeStr: formatTime(Date.now()),
       blocks: [{
         type: 'text',
-        text: displayText,
+        text,
         segments: [],
       }],
-      attachments: selectedImage ? [{ type: 'image', previewUrl: selectedImage.path }] : [],
+      attachments: selectedImages.map((img) => ({ type: 'image', previewUrl: img.path })),
     }
 
+    const nextIdx = (this.data.messages || []).length
     this.setData({
       sending: true,
       inputText: '',
-      selectedImage: null,
-      messages: [...this.data.messages, userMsg],
+      selectedImages: [],
+      showActionMenu: false,
+      [`messages[${nextIdx}]`]: userMsg,
       thinking: true,
       aborting: false,
       thinkingSeconds: 0,
@@ -658,25 +1135,32 @@ Page({
     const sendText = text
 
     try {
-      let attachments = []
-      if (selectedImage) {
-        // Upload image and attach to message
-        const filename = `image_${Date.now()}.png`
-        const uploadRes = await relay.uploadFile(this.data.sessionId, filename, selectedImage.base64, 'image/png')
+      const attachments = []
+      for (let i = 0; i < selectedImages.length; i++) {
+        const img = selectedImages[i]
+        const { ext, mimeType } = detectImageType(img.path)
+        const filename = `image_${Date.now()}_${i}.${ext}`
+        const uploadRes = await relay.uploadFile(this.data.sessionId, filename, img.base64, mimeType)
+        const serverPath = uploadRes?.path || ''
+        // Persist locally for 7 days so image stays visible across reloads
+        await imageCache.saveLocalImage(img.path, [serverPath, filename])
         attachments.push({
-          id: `att_${Date.now()}`,
+          id: `att_${Date.now()}_${i}`,
           filename,
-          mimeType: 'image/png',
-          size: selectedImage.size || 0,
-          path: uploadRes?.path || '',
+          mimeType,
+          size: img.size || 0,
+          path: serverPath,
         })
       }
       await relay.sendMessage(this.data.sessionId, sendText, attachments)
       this.setData({ sending: false })
     } catch (err) {
       console.error('[chat] send failed', err)
-      this.setData({ sending: false, thinking: false })
-      this._offerResumeOrRetry(err, sendText)
+      this.stopThinkingTimer()
+      // Remove optimistic bubble so retrying won't duplicate it
+      const cleaned = (this.data.messages || []).filter((m) => m && m.id !== localMsgId)
+      this.setData({ sending: false, thinking: false, messages: cleaned })
+      this._offerResumeOrRetry(err, sendText, selectedImages)
     }
   },
 
@@ -689,7 +1173,7 @@ Page({
    *  - anything else → generic "start the conversation on the terminal" modal,
    *    or the real error + retry for persistent-store agents
    */
-  async _offerResumeOrRetry(err, text) {
+  async _offerResumeOrRetry(err, text, selectedImages) {
     const relay = require('../../utils/relay')
     const timedOut = err && err.message === 'Request timeout'
     let inactive = false
@@ -758,8 +1242,8 @@ Page({
       success: (res) => {
         if (!res.confirm) return
         if (retry) {
-          // Restore the drafted text and send again
-          this.setData({ inputText: text })
+          // Restore the drafted text + images and send again
+          this.setData({ inputText: text, selectedImages: Array.isArray(selectedImages) ? selectedImages : [] })
           this.onSend()
         } else {
           wx.switchTab({ url: '/pages/index/index' })
@@ -1032,10 +1516,15 @@ Page({
     const { msgIdx, blockIdx } = e.currentTarget.dataset
     const mi = parseInt(msgIdx, 10)
     const bi = parseInt(blockIdx, 10)
-    const block = this.data.messages[mi]?.blocks?.[bi]
+    const msg = this.data.messages[mi]
+    const block = msg?.blocks?.[bi]
     if (!block || block.type !== 'thinking') return
-    const key = `messages[${mi}].blocks[${bi}].collapsed`
-    this.setData({ [key]: !block.collapsed })
+    const isLiveAutoOpen = this.data.thinking && msg.id === this.data.lastAgentId && block._isLatestThinking && !block._userCollapsed
+    const isOpen = !block.collapsed || isLiveAutoOpen
+    this.setData({
+      [`messages[${mi}].blocks[${bi}].collapsed`]: isOpen,
+      [`messages[${mi}].blocks[${bi}]._userCollapsed`]: isOpen,
+    })
   },
 
   // ── Thinking timer ──
@@ -1089,36 +1578,57 @@ Page({
   async onChooseImage() {
     if (!this.data.caps.attachments) return  // agent can't receive uploads
     this.setData({ showActionMenu: false })
+    const remaining = 9 - (this.data.selectedImages || []).length
+    if (remaining <= 0) {
+      wx.showToast({ title: '最多选择 9 张图片', icon: 'none' })
+      return
+    }
     const relay = require('../../utils/relay')
     try { await relay.ensurePrivacyAuthorize() } catch { return }
     wx.chooseMedia({
-      count: 1,
+      count: remaining,
       mediaType: ['image'],
       sourceType: ['album', 'camera'],
-      success: (res) => {
-        const file = res.tempFiles[0]
-        if (!file) return
-        readFileAsBase64(file.tempFilePath).then((base64) => {
-          this.setData({
-            selectedImage: {
-              path: file.tempFilePath,
+      sizeType: ['compressed'],
+      success: async (res) => {
+        const files = res.tempFiles || []
+        if (files.length === 0) return
+        try {
+          const added = []
+          for (const file of files) {
+            if (!file || !file.tempFilePath) continue
+            const compressed = await compressImageIfNeeded(file.tempFilePath, file.size || 0)
+            const base64 = await readFileAsBase64(compressed.path)
+            added.push({
+              path: compressed.path,
               base64,
-              size: file.size,
-            },
-          })
-        }).catch((err) => {
+              size: compressed.size || file.size || 0,
+            })
+          }
+          if (added.length > 0) {
+            this.setData({
+              selectedImages: [...(this.data.selectedImages || []), ...added],
+            })
+          }
+        } catch (err) {
           console.error('Failed to read image file', err)
           wx.showToast({ title: '图片读取失败', icon: 'none' })
-        })
+        }
       },
     })
   },
 
   /**
-   * Remove the currently selected image attachment.
+   * Remove one selected image attachment by index (or all if no index).
    */
-  onRemoveImage() {
-    this.setData({ selectedImage: null })
+  onRemoveImage(e) {
+    const idx = e && e.currentTarget && e.currentTarget.dataset ? e.currentTarget.dataset.index : undefined
+    if (typeof idx === 'number') {
+      const next = (this.data.selectedImages || []).filter((_, i) => i !== idx)
+      this.setData({ selectedImages: next })
+    } else {
+      this.setData({ selectedImages: [] })
+    }
   },
 
   // ── Quick commands ──
@@ -1193,10 +1703,20 @@ Page({
   },
 
   onPreviewImage(e) {
-    const { url } = e.currentTarget.dataset
-    if (url) {
-      wx.previewImage({ urls: [url], current: url })
+    const { url, msgId, from } = e.currentTarget.dataset
+    if (!url) return
+    let urls = [url]
+    if (from === 'selected') {
+      const list = (this.data.selectedImages || []).map((img) => img.path).filter(Boolean)
+      if (list.length > 0) urls = list
+    } else if (msgId) {
+      const msg = (this.data.messages || []).find((m) => m && m.id === msgId)
+      const list = (msg && Array.isArray(msg.attachments) ? msg.attachments : [])
+        .map((att) => att.previewUrl || att.path)
+        .filter(Boolean)
+      if (list.length > 0) urls = list
     }
+    wx.previewImage({ urls, current: url })
   },
 
   // ── Phone action handling ──
@@ -1348,17 +1868,53 @@ Page({
     }
     flushRun()
 
+    const tailSnippet = (str, maxChars = 120) => {
+      const clean = String(str || '').replace(/\r/g, '').trim()
+      if (!clean) return ''
+      const lines = clean.split('\n').map((l) => l.trim()).filter(Boolean)
+      const tail = lines.slice(-2).join(' ')
+      return tail.length > maxChars ? '…' + tail.slice(-maxChars) : tail
+    }
+
     for (const msg of messages) {
       if (!msg || !msg.blocks) continue
       let lastTextIdx = -1
-      msg.blocks.forEach((b, i) => { if (b.type === 'text') lastTextIdx = i })
+      let lastThinkingIdx = -1
+      msg.blocks.forEach((b, i) => {
+        if (b.type === 'text') lastTextIdx = i
+        if (b.type === 'thinking') lastThinkingIdx = i
+      })
       let procCount = 0
+      const liveAll = []
       msg.blocks.forEach((b, i) => {
         b._isProc = i !== lastTextIdx && b.type !== 'permission'
-        if (b._isProc) procCount++
+        b._isLatestThinking = b.type === 'thinking' && i === lastThinkingIdx
+        if (b.type === 'tool-group' && Array.isArray(b.tools)) {
+          const total = b.tools.length
+          b.tools.forEach((t, ti) => {
+            t._showLive = ti >= total - 4 || t.state === 'running'
+          })
+        }
+        if (b._isProc) {
+          procCount++
+          if (b.type === 'thinking') {
+            const snippet = tailSnippet(b.text, 120)
+            if (snippet) liveAll.push({ kind: 'thinking', text: snippet })
+          } else if (b.type === 'text') {
+            const snippet = tailSnippet(b.text, 120)
+            if (snippet) liveAll.push({ kind: 'text', text: snippet })
+          } else if (b.type === 'tool-call') {
+            liveAll.push({ kind: 'tool', toolId: b.toolId || '', state: b.state || 'completed', name: b.name || 'Tool', summary: b.paramSummary || '' })
+          } else if (b.type === 'tool-group' && Array.isArray(b.tools)) {
+            b.tools.forEach((t) => {
+              liveAll.push({ kind: 'tool', toolId: t.toolId || '', state: t.state || 'completed', name: t.name || 'Tool', summary: t.paramSummary || '' })
+            })
+          }
+        }
       })
       msg.hasProcess = procCount > 0
       msg.procCount = procCount
+      msg.liveItems = liveAll.slice(-3)
       msg.processOpen = !!prevOpen[msg.id]
     }
     this._lastAgentId = lastAgentId

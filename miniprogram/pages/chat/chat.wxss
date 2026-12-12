@@ -320,15 +320,34 @@
   flex: 1;
 }
 
+.thinking-live-dot {
+  width: 12rpx;
+  height: 12rpx;
+  border-radius: 50%;
+  background: var(--primary);
+  flex-shrink: 0;
+  animation: dot-breathing 1.5s ease-in-out infinite;
+}
+
 .thinking-block-body {
   color: var(--text-3);
   font-style: italic;
   font-size: 24rpx;
   line-height: 1.6;
-  padding: 8rpx 0;
+  padding: 8rpx 0 8rpx 16rpx;
+  margin-left: 6rpx;
+  border-left: 4rpx solid var(--border-1);
   white-space: pre-wrap;
   word-break: break-word;
   overflow: hidden;
+}
+
+.thinking-block-body.live {
+  color: var(--text-2);
+  font-style: normal;
+  max-height: 280rpx;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 /* ═══════════════════════════════════
@@ -440,9 +459,69 @@
   opacity: 0.5;
 }
 
+.proc-row-icon.live {
+  border-radius: 50%;
+  background: var(--primary);
+  opacity: 1;
+  animation: dot-breathing 1.5s ease-in-out infinite;
+}
+
 .proc-row-label {
   font-size: 22rpx;
   color: var(--text-3, #86909c);
+}
+
+/* Compact rolling live ticker shown under proc-row while a turn is active */
+.live-ticker {
+  display: flex;
+  flex-direction: column;
+  gap: 8rpx;
+  margin: 4rpx 0 12rpx 8rpx;
+  padding: 10rpx 16rpx;
+  border-left: 4rpx solid rgba(22, 93, 255, 0.35);
+  background: rgba(22, 93, 255, 0.03);
+  border-radius: 0 12rpx 12rpx 0;
+}
+
+.live-ticker-item {
+  display: flex;
+  align-items: center;
+  gap: 10rpx;
+  min-width: 0;
+}
+
+.live-ticker-tool {
+  font-size: 22rpx;
+  font-family: 'SF Mono', Menlo, Monaco, 'Courier New', monospace;
+  font-weight: 500;
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
+.live-ticker-summary {
+  font-size: 22rpx;
+  font-family: 'SF Mono', Menlo, Monaco, 'Courier New', monospace;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.live-ticker-text {
+  font-size: 23rpx;
+  line-height: 1.5;
+  color: var(--text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.live-ticker-text.is-thinking {
+  color: var(--text-3);
 }
 
 .tool-group-item-header {
@@ -987,14 +1066,21 @@
 .msg-attachments {
   display: flex;
   flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: flex-end;
   gap: 12rpx;
   margin-bottom: 8rpx;
 }
 
 .msg-image {
-  width: 280rpx;
+  display: block;
+  width: 320rpx;
   border-radius: var(--r-md);
   background: var(--bg-2);
+}
+
+.msg-attachments.multi .msg-image {
+  width: 240rpx;
 }
 
 /* ═══════════════════════════════════
@@ -1123,9 +1209,16 @@
   left: 0;
   right: 0;
   z-index: 10;
+  display: flex;
+  flex-direction: column;
 }
 
 .input-bar {
+  position: relative;
+  bottom: auto;
+  left: auto;
+  right: auto;
+  flex-shrink: 0;
   display: flex;
   align-items: flex-end;
   gap: 12rpx;
@@ -1134,6 +1227,10 @@
   background: var(--bg-base);
   border-top: 1rpx solid var(--border-2);
   box-sizing: border-box;
+}
+
+.input-bar.panel-open {
+  padding-bottom: 16rpx;
 }
 
 /* ── YOLO toggle (left of textarea) ── */
@@ -1259,16 +1356,13 @@
   animation: spin 1s linear infinite;
 }
 
-/* ── Action panel (separate fixed at bottom) ── */
+/* ── Action panel (stacked inside .input-area below .input-bar) ── */
 .action-panel-fixed {
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  z-index: 9;
+  width: 100%;
+  flex-shrink: 0;
   background: #f7f8fa;
   border-top: 1rpx solid var(--border-2);
-  animation: slide-up-panel 0.25s ease-out;
+  animation: slide-up-panel 0.2s ease-out;
 }
 
 @keyframes slide-up-panel {
@@ -1368,8 +1462,9 @@
 }
 
 .action-text {
-  font-size: 22rpx;
-  color: var(--text-3);
+  font-size: 24rpx;
+  line-height: 1.3;
+  color: var(--text-2);
   white-space: nowrap;
 }
 
@@ -1484,24 +1579,34 @@
 
 /* ── Image preview bar ── */
 .image-preview-bar {
-  position: fixed;
-  bottom: 200rpx;
-  bottom: calc(200rpx + env(safe-area-inset-bottom));
-  left: 0;
-  right: 0;
-  display: flex;
-  align-items: center;
-  gap: 16rpx;
+  width: 100%;
+  height: 168rpx;
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 16rpx 24rpx;
   background: var(--bg-1);
   border-top: 1rpx solid var(--border-2);
-  z-index: 9;
+  box-sizing: border-box;
   animation: slide-up-preview 0.2s ease-out;
 }
 
 @keyframes slide-up-preview {
-  from { opacity: 0; transform: translateY(20rpx); }
+  from { opacity: 0; transform: translateY(12rpx); }
   to   { opacity: 1; transform: translateY(0); }
+}
+
+.preview-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 16rpx;
+  padding: 12rpx 12rpx 4rpx 0;
+}
+
+.preview-item {
+  position: relative;
+  width: 120rpx;
+  height: 120rpx;
+  flex-shrink: 0;
 }
 
 .preview-thumb {
@@ -1512,17 +1617,33 @@
 }
 
 .preview-remove {
-  width: 44rpx;
-  height: 44rpx;
+  position: absolute;
+  top: -10rpx;
+  right: -10rpx;
+  width: 38rpx;
+  height: 38rpx;
   border-radius: 50%;
-  background: rgba(0, 0, 0, 0.5);
+  background: rgba(0, 0, 0, 0.65);
   color: #fff;
-  font-size: 28rpx;
+  font-size: 24rpx;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.preview-add {
+  width: 120rpx;
+  height: 120rpx;
+  border-radius: var(--r-md);
+  border: 2rpx dashed var(--border-1);
+  color: var(--text-3);
+  font-size: 48rpx;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  line-height: 1;
+  box-sizing: border-box;
 }
 
 /* ═══════════════════════════════════
@@ -1686,7 +1807,23 @@
   border-left-color: rgba(255, 255, 255, 0.3);
 }
 .chat-page.dark-wallpaper .thinking-block-body {
-  color: rgba(255, 255, 255, 0.4);
+  color: rgba(255, 255, 255, 0.45);
+  border-left-color: rgba(255, 255, 255, 0.14);
+}
+.chat-page.dark-wallpaper .thinking-block-body.live {
+  color: rgba(255, 255, 255, 0.72);
+}
+.chat-page.dark-wallpaper .live-ticker {
+  background: rgba(255, 255, 255, 0.05);
+  border-left-color: rgba(129, 140, 248, 0.5);
+}
+.chat-page.dark-wallpaper .live-ticker-tool,
+.chat-page.dark-wallpaper .live-ticker-text {
+  color: rgba(255, 255, 255, 0.75);
+}
+.chat-page.dark-wallpaper .live-ticker-summary,
+.chat-page.dark-wallpaper .live-ticker-text.is-thinking {
+  color: rgba(255, 255, 255, 0.48);
 }
 .chat-page.dark-wallpaper .thinking-block-divider {
   border-top-color: rgba(255, 255, 255, 0.08);

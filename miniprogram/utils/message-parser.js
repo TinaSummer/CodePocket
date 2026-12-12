@@ -336,10 +336,9 @@ function createParser() {
       const rawText = extractUserText(content)
       const text = stripPersonaPrefix(rawText)
       const attachments = []
-      if (isObject(m.content)) {
-        const att = m.content.attachments || m.content.meta?.attachments
-        if (Array.isArray(att)) attachments.push(...att.filter(Boolean))
-      }
+      const att = (isObject(content) && content.attachments)
+        || (isObject(m.content) && (m.content.attachments || m.content.meta?.attachments))
+      if (Array.isArray(att)) attachments.push(...att.filter(Boolean))
       return {
         id: m.id, role: 'user', timeStr: formatTime(m.createdAt), text,
         blocks: [{ type: 'text', text, segments: [] }],

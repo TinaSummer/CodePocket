@@ -1,6 +1,23 @@
 const relay = require('../../utils/relay')
 const { normalizeProviders } = require('../../utils/providers')
-const RELAY_HTTP = relay.getRelayUrl().replace(/\/ws$/, '').replace(/^wss/, 'https').replace(/^ws/, 'http')
+const phoneActions = require('../../utils/phone-actions')
+
+// Resolved per call: the relay address can change (设置 → Relay 地址) while this page is alive
+function relayHttp() {
+  return relay.getHttpUrl()
+}
+
+// Legacy admin login (long-press 版本 → paste RELAY_KEYS) keeps its key here —
+// NOT in relay_key: that is the PAIRING key, and the relay only accepts
+// keys.json entries for pairing. Overwriting it got the next re-pair rejected
+// with invalid_key, after which relay.js wiped the pairing key and tokens.
+const ADMIN_KEY_STORAGE = 'admin_key'
+
+// Key for the /register/admin/* APIs: the pasted admin key, else the user's
+// own key (the relay also honours admin-flagged user keys).
+function adminCredential() {
+  return wx.getStorageSync(ADMIN_KEY_STORAGE) || wx.getStorageSync('relay_key') || ''
+}
 
 const PRESET_WALLPAPERS = [
   { id: 'paper', name: '纸张' },
@@ -10,6 +27,9 @@ const PRESET_WALLPAPERS = [
 ]
 
 Page({
+  // Phone-tool confirm modal (shared with chat/index; app.js does the dispatching)
+  ...phoneActions.pageHandlers,
+
   data: {
     connected: false,
     version: 'v2.0.0',
@@ -27,6 +47,7 @@ Page({
     showGuide: false,
     relayUrlDisplay: '',
     hubAgents: 'Claude Code',
+    phoneModal: { visible: false, actionId: '', tool: '', params: {} },
   },
 
   onShow() {
@@ -101,13 +122,13 @@ Page({
   },
 
   _checkAdmin() {
-    const key = wx.getStorageSync('relay_key')
+    const key = adminCredential()
     if (!key) return
     // Get fresh wx.login code so relay can resolve openid and auto-promote admin
     wx.login({
       success: ({ code }) => {
         wx.request({
-          url: `${RELAY_HTTP}/register/admin/check`,
+          url: `${relayHttp()}/register/admin/check`,
           method: 'POST',
           data: { key, code },
           success: (res) => {
@@ -118,7 +139,7 @@ Page({
       // If wx.login fails, fall back to legacy ADMIN_KEY path
       fail: () => {
         wx.request({
-          url: `${RELAY_HTTP}/register/admin/check`,
+          url: `${relayHttp()}/register/admin/check`,
           method: 'POST',
           data: { key },
           success: (res) => {
@@ -141,12 +162,12 @@ Page({
         const key = (res.content || '').trim()
         if (!key) return
         wx.request({
-          url: `${RELAY_HTTP}/register/admin/check`,
+          url: `${relayHttp()}/register/admin/check`,
           method: 'POST',
           data: { key },
           success: (r) => {
             if (r.data?.isAdmin) {
-              wx.setStorageSync('relay_key', key)
+              wx.setStorageSync(ADMIN_KEY_STORAGE, key)
               this.setData({ isAdmin: true })
               wx.showToast({ title: '已切换为管理员', icon: 'success' })
             } else {
@@ -256,9 +277,9 @@ Page({
 
   onShowKeyManager() {
     this.setData({ showKeyManager: true, keyListLoading: true, keyList: [] })
-    const key = wx.getStorageSync('relay_key')
+    const key = adminCredential()
     wx.request({
-      url: `${RELAY_HTTP}/register/admin/keys`,
+      url: `${relayHttp()}/register/admin/keys`,
       method: 'POST',
       data: { key },
       success: (res) => {
@@ -292,9 +313,9 @@ Page({
       content: `确定禁用 ${name} 的 Key？该用户下次打开小程序会自动获得新 Key。`,
       success: (res) => {
         if (!res.confirm) return
-        const key = wx.getStorageSync('relay_key')
+        const key = adminCredential()
         wx.request({
-          url: `${RELAY_HTTP}/register/admin/revoke`,
+          url: `${relayHttp()}/register/admin/revoke`,
           method: 'POST',
           data: { key, id },
           success: (res) => {

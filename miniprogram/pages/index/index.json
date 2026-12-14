@@ -1,4 +1,7 @@
 {
   "navigationBarTitleText": "会话",
-  "enablePullDownRefresh": true
+  "enablePullDownRefresh": true,
+  "usingComponents": {
+    "phone-action-modal": "/components/phone-action-modal/phone-action-modal"
+  }
 }

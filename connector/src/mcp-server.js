@@ -1,4 +1,5 @@
 const http = require('http')
+const nodeCrypto = require('crypto')
 
 // Tool definitions — each tool's JSON Schema for MCP tools/list
 const TOOLS = [
@@ -93,7 +94,12 @@ const TOOLS = [
 
 let pendingPhoneActions = new Map() // actionId -> { resolve, timer, rpcId }
 let sendToRelayFn = null
-let sseResponse = null // SSE response object for sending events to Claude Code
+// One entry per SSE stream, keyed by the sessionId announced in that stream's
+// `endpoint` event. Claude Code opens a stream per session and POSTs to the
+// endpoint it was given, so every response can be routed back to the stream
+// its request came from. (A single shared response wrote every session's tool
+// results into whichever stream had connected last.)
+const sseConnections = new Map()
 let messageEndpoint = ''
 
 /**
@@ -111,8 +117,12 @@ function startMcpServer(relaySender) {
 
       if (req.url === '/sse' && req.method === 'GET') {
         handleSSE(req, res)
-      } else if (req.url === '/message' && req.method === 'POST') {
-        handleMessage(req, res)
+      } else if (req.url.split('?')[0] === '/message' && req.method === 'POST') {
+        // Only the stream that announced this sessionId may post to it — a
+        // request without one (e.g. from a web page) has no connection to answer on
+        const sse = sseConnections.get(new URL(req.url, 'http://127.0.0.1').searchParams.get('sessionId'))
+        if (!sse) { res.writeHead(404); res.end('Unknown sessionId'); return }
+        handleMessage(req, res, sse)
       } else {
         res.writeHead(404)
         res.end('Not found')
@@ -147,10 +157,10 @@ function handleSSE(req, res) {
     'Connection': 'keep-alive',
   })
 
-  // Send the endpoint URL as the first event
-  res.write(`event: endpoint\ndata: ${messageEndpoint}\n\n`)
-
-  sseResponse = res
+  // Each stream gets its own message endpoint; the sessionId ties POSTs back to it
+  const sseSessionId = nodeCrypto.randomUUID()
+  sseConnections.set(sseSessionId, res)
+  res.write(`event: endpoint\ndata: ${messageEndpoint}?sessionId=${sseSessionId}\n\n`)
 
   // Heartbeat every 15s to keep SSE connection alive
   const heartbeat = setInterval(() => {
@@ -163,11 +173,11 @@ function handleSSE(req, res) {
 
   req.on('close', () => {
     clearInterval(heartbeat)
-    if (sseResponse === res) sseResponse = null
+    sseConnections.delete(sseSessionId)
   })
 }
 
-function handleMessage(req, res) {
+function handleMessage(req, res, sse) {
   let body = ''
   req.on('data', (chunk) => { body += chunk })
   req.on('end', () => {
@@ -187,18 +197,18 @@ function handleMessage(req, res) {
           capabilities: { tools: {} },
           serverInfo: { name: 'codepocket-phone', version: '1.0.0' },
         },
-      })
+      }, sse)
     } else if (method === 'tools/list') {
-      sendSSE({ jsonrpc: '2.0', id, result: { tools: TOOLS } })
+      sendSSE({ jsonrpc: '2.0', id, result: { tools: TOOLS } }, sse)
     } else if (method === 'tools/call') {
-      handleToolCall(id, params)
+      handleToolCall(id, params, sse)
     } else if (method === 'notifications/initialized') {
       // Client notification, no response needed
     }
   })
 }
 
-async function handleToolCall(rpcId, params) {
+async function handleToolCall(rpcId, params, sse) {
   const toolName = params?.name
   const toolArgs = params?.arguments || {}
 
@@ -229,7 +239,7 @@ async function handleToolCall(rpcId, params) {
     pendingPhoneActions.set(actionId, { resolve, rpcId, timer })
   })
 
-  sendSSE({ jsonrpc: '2.0', id: rpcId, result: { content: [{ type: 'text', text: JSON.stringify(result) }] } })
+  sendSSE({ jsonrpc: '2.0', id: rpcId, result: { content: [{ type: 'text', text: JSON.stringify(result) }] } }, sse)
 }
 
 /**
@@ -248,9 +258,9 @@ function handlePhoneActionResponse(msg) {
   })
 }
 
-function sendSSE(data) {
-  if (sseResponse && !sseResponse.writableEnded) {
-    sseResponse.write(`event: message\ndata: ${JSON.stringify(data)}\n\n`)
+function sendSSE(data, sse) {
+  if (sse && !sse.writableEnded) {
+    sse.write(`event: message\ndata: ${JSON.stringify(data)}\n\n`)
   }
 }
 

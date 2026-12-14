@@ -86,13 +86,13 @@ function parseTable(lines) {
   const dataRows = rows.filter(r => !r.every(c => /^[-:]+$/.test(c)))
   if (dataRows.length === 0) return ''
 
-  let html = '<table style="width:100%;border-collapse:collapse;margin:12rpx 0;font-size:26rpx;line-height:1.6;">'
+  let html = '<table style="width:100%;table-layout:fixed;border-collapse:collapse;margin:12rpx 0;font-size:26rpx;line-height:1.6;word-break:break-word;">'
   dataRows.forEach((row, idx) => {
     const tag = idx === 0 ? 'th' : 'td'
     const bg = idx === 0 ? 'background:rgba(102,126,234,0.06);font-weight:600;' : (idx % 2 === 0 ? 'background:#fafbfc;' : '')
     html += '<tr>'
     row.forEach(cell => {
-      html += '<' + tag + ' style="border:1rpx solid #e5e6eb;padding:12rpx 16rpx;' + bg + '">' + formatInline(cell) + '</' + tag + '>'
+      html += '<' + tag + ' style="border:1rpx solid #e5e6eb;padding:12rpx 16rpx;word-break:break-word;overflow-wrap:anywhere;' + bg + '">' + formatInline(cell) + '</' + tag + '>'
     })
     html += '</tr>'
   })
@@ -106,7 +106,7 @@ function formatInline(text) {
   text = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
   // Inline code: `code` → styled <code>
-  text = text.replace(/`([^`]+)`/g, '<code style="background:#f2f3f5;padding:2px 6px;border-radius:3px;font-family:Menlo,Monaco,monospace;font-size:0.9em;">$1</code>')
+  text = text.replace(/`([^`]+)`/g, '<code style="background:#f2f3f5;padding:2px 6px;border-radius:3px;font-family:Menlo,Monaco,monospace;font-size:0.9em;word-break:break-all;overflow-wrap:anywhere;">$1</code>')
 
   // Bold: **text** → <strong>
   text = text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')

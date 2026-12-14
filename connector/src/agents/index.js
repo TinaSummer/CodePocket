@@ -1,11 +1,13 @@
 /**
  * Agent router — single interception surface between the relay pipe and the
- * hub binary. Session IDs are namespaced: 'codex:<threadId>' / 'zcode:<taskId>'.
- * Anything without a known prefix falls through to the hub (claude) unchanged.
+ * hub binary. Session IDs are namespaced: 'codex:<threadId>' / 'zcode:<taskId>' /
+ * 'deva:<sessionId>'. Anything without a known prefix falls through to the hub
+ * (claude) unchanged.
  *
  * Rendering paths (list/detail/messages) read local files (verified formats);
- * control paths (send/stop/approve) go through codexLive and require the
- * codex CLI on the machine — honest errors otherwise.
+ * control paths (send/stop/approve) go through the live adapters — codexLive
+ * (codex app-server), zcodeLive (ZCode's remote relay), devaLive (Deva's phone
+ * channel) — and fail with honest errors when the desktop side is not there.
  */
 const rollout = require('./codexRollout')
 const live = require('./codexLive')
@@ -13,7 +15,11 @@ const zcode = require('./zcodeIndex')
 const zcodeLive = require('./zcodeLive')
 const zcodeEngine = require('./zcodeEngine')
 const zcodeStore = require('./zcodeStore')
+const deva = require('./devaIndex')
+const devaLive = require('./devaLive')
 const registry = require('./registry')
+const uploads = require('./uploads')
+const computerFiles = require('./computerFiles')
 
 function ok(data) { return { status: 200, data } }
 function err(status, message) { return { status, data: { error: message } } }
@@ -28,16 +34,24 @@ function providers() {
   return registry.listProviders()
 }
 
-/** Agent-side session rows (codex + zcode) for merging into GET /api/sessions. */
+/**
+ * Before the relay link is up a send still goes through (it connects on
+ * demand), so uploads are on offer too; the rest stays read-only until then.
+ */
+function zcodeIdleCaps() {
+  return { ...zcode.READONLY_CAPS, attachments: true, resume: true, share: true, spawn: true }
+}
+
+/** Agent-side session rows (codex + zcode + deva) for merging into GET /api/sessions. */
 function agentSessions() {
   const discovered = live.discoveredCaps()   // null without codex CLI
   const rows = rollout.sessionRows(_liveMapWithDiscovered(discovered))
   const zRows = zcode.listSessions().map(r => ({
     ...r,
     // 发送/新建能力取决于 ws2 中继是否已连接（连接会占用官方手机端位）
-    capabilities: zcodeLive.isReady() ? zcodeLive.LIVE_CAPS : { ...zcode.READONLY_CAPS, resume: true, share: true, spawn: true },
+    capabilities: zcodeLive.isReady() ? zcodeLive.LIVE_CAPS : zcodeIdleCaps(),
   }))
-  return rows.concat(zRows)
+  return rows.concat(zRows, deva.sessionRows(devaLive.view()))
 }
 
 function _liveMapWithDiscovered(discoveredCaps) {
@@ -75,7 +89,7 @@ function _codexDetail(sessionId) {
 function zcodeDetail(sessionId) {
   const detail = zcode.sessionDetail(sessionId)
   if (detail.session) {
-    detail.session.capabilities = zcodeLive.isReady() ? zcodeLive.LIVE_CAPS : { ...zcode.READONLY_CAPS, resume: true, share: true, spawn: true }
+    detail.session.capabilities = zcodeLive.isReady() ? zcodeLive.LIVE_CAPS : zcodeIdleCaps()
   }
   return detail
 }
@@ -113,6 +127,19 @@ function applyStreamOverlay(sessionId, result) {
 }
 
 /**
+ * The newest page of a ZCode session, followed by what the user sent that
+ * ZCode has queued behind the answer that is running (zcodeStore.queuedInputs):
+ * it was sent after everything the store has, so it goes after the stream too.
+ */
+function withQueued(sessionId, result) {
+  try {
+    const queued = zcodeStore.queuedInputs(sessionId)
+    if (!queued.length || !result || !Array.isArray(result.messages)) return result
+    return { ...result, messages: result.messages.concat(queued) }
+  } catch { return result }
+}
+
+/**
  * Handle an agent-namespaced REST call. Returns {status, data} or null when
  * the path belongs to the hub. `p` is the request path without query string,
  * `query` its parsed parameters ({} when absent).
@@ -134,8 +161,9 @@ function handleRest(method, p, body, query = {}) {
       case 'messages':
         if (method === 'GET') return ok(rollout.readMessages(id))
         if (method === 'POST') {
-          const text = body && body.text
-          if (!text || typeof text !== 'string') return err(400, 'text is required')
+          // Files land in the inbox (uploads.js); the agent reads them by path
+          const text = uploads.textWithNote(id, body && body.text, body && body.attachments)
+          if (!text) return err(400, 'text is required')
           return live.sendMessage(id, text)
             .then(() => ok({ ok: true }))
             .catch(e => err(502, e.message))
@@ -147,6 +175,16 @@ function handleRest(method, p, body, query = {}) {
           .catch(e => err(502, e.message))
       case 'archive':
         return err(400, 'Codex 会话保存在 ~/.codex，暂不支持归档')
+      case 'upload':
+        if (method !== 'POST') return err(405, 'method not allowed')
+        return uploads.handle(method, p, body)
+      case 'file':
+        // 预览 on a tool card: the file as it is on disk now (home only, see
+        // computerFiles); a relative path is against the session's folder
+        if (method !== 'GET') return err(405, 'method not allowed')
+        return rollout.readFile(id, query.path)
+          .then(data => ok({ success: true, data }))
+          .catch(e => err(e.status || 500, e.message))
       default:
         break
     }
@@ -157,9 +195,63 @@ function handleRest(method, p, body, query = {}) {
         .then(() => ok({ ok: true }))
         .catch(e => err(502, e.message))
     }
-    const unsupported = ['permission-mode', 'upload', 'file', 'resume', 'compact']
+    const unsupported = ['permission-mode', 'resume', 'compact']
     if (unsupported.includes(action)) {
       return err(400, `Codex 会话暂不支持该操作: ${action}`)
+    }
+    return err(404, 'not found')
+  }
+
+  if (deva.isDevaSession(id)) {
+    const view = devaLive.view()
+    if (action === '') return method === 'GET' ? ok(deva.sessionDetail(id, view)) : err(405, 'method not allowed')
+    switch (action) {
+      case 'messages':
+        if (method === 'GET') return ok(deva.readMessages(id, intParam(query.limit), intParam(query.beforeSeq), view))
+        if (method === 'POST') {
+          const text = body && typeof body.text === 'string' ? body.text : ''
+          const attachments = body && body.attachments
+          if (!text.trim() && !(Array.isArray(attachments) && attachments.length)) return err(400, 'text is required')
+          return devaLive.sendMessage(id, text, attachments)
+            .then(r => ok(r))
+            .catch(e => err(502, e.message))
+        }
+        return err(405, 'method not allowed')
+      case 'upload':
+        if (method !== 'POST') return err(405, 'method not allowed')
+        return uploads.handle(method, p, body)
+      case 'file':
+        // 预览 on a tool card, or a picture the user sent (deva-media:<blob>):
+        // the file as it is on disk now (home only, see computerFiles); a
+        // relative path is against the session's folder
+        if (method !== 'GET') return err(405, 'method not allowed')
+        return deva.readFile(id, query.path)
+          .then(data => ok({ success: true, data }))
+          .catch(e => err(e.status || 500, e.message))
+      case 'abort':
+        return devaLive.stop(id)
+          .then(r => ok(r))
+          .catch(e => err(502, e.message))
+      case 'archive':
+        return devaLive.archive(id, true)
+          .then(() => ok({ ok: true }))
+          .catch(e => err(502, e.message))
+      case 'permission-mode':
+        // Deva has no per-tool permission prompts (exec policy is desktop-owned)
+        return method === 'POST' ? ok({ ok: true }) : err(405, 'method not allowed')
+      default:
+        break
+    }
+    // approve / deny answer one of Deva's interaction cards (plan, ask, mount …)
+    const perm = /^permissions\/([^/]+)\/(approve|deny)$/.exec(action)
+    if (perm) {
+      return devaLive.respond(id, perm[1], perm[2], body || {})
+        .then(r => ok(r))
+        .catch(e => err(502, e.message))
+    }
+    const unsupported = ['resume', 'compact', 'delete']
+    if (unsupported.includes(action)) {
+      return err(400, `Deva 会话暂不支持该操作: ${action}`)
     }
     return err(404, 'not found')
   }
@@ -173,25 +265,49 @@ function handleRest(method, p, body, query = {}) {
           // the desktop app holds the session). Fallback: engine; then notice.
           const beforeSeq = intParam(query.beforeSeq)
           const fromStore = zcodeStore.available() ? zcodeStore.readMessages(id, intParam(query.limit), beforeSeq) : null
-          // The live overlay belongs to the newest page — older pages are settled history
-          if (fromStore) return ok(beforeSeq === null ? applyStreamOverlay(id, fromStore) : fromStore)
+          // The live overlay belongs to the newest page — older pages are settled history.
+          // So does what the user sent that ZCode has queued behind the answer
+          // that is running: it goes after it, until ZCode writes it into the conversation
+          if (fromStore) return ok(beforeSeq === null ? withQueued(id, applyStreamOverlay(id, fromStore)) : fromStore)
           return zcodeEngine.readMessages(id)
             .then(r => (r.error ? Promise.reject(new Error(r.error)) : r))
             .then(r => ok(applyStreamOverlay(id, r)))
             .catch(() => ok(zcode.readMessages(id)))
         }
         if (method === 'POST') {
-          const text = body && body.text
-          if (!text || typeof text !== 'string') return err(400, 'text is required')
-          return zcodeLive.sendMessage(id, text)
+          const attachments = body && body.attachments
+          // Only staged files go through the protocol; inbox files are named in the text
+          const { native, inbox } = uploads.splitInbox(attachments)
+          const text = uploads.textWithNote(id, body && body.text, inbox)
+          if (!text && native.length === 0) return err(400, 'text is required')
+          return zcodeLive.sendMessage(id, text, native)
             .then(r => ok(r))
-            .catch(e => err(502, e.message))
+            .catch(e => err(Number.isInteger(e.status) ? e.status : 502, e.message))
         }
         return err(405, 'method not allowed')
+      case 'abort':
+        // 中止: the conversation command ZCode's own client sends to stop the
+        // answer that is running
+        if (method !== 'POST') return err(405, 'method not allowed')
+        return zcodeLive.stopSession(id)
+          .then(r => ok(r))
+          .catch(e => err(Number.isInteger(e.status) ? e.status : 502, e.message))
+      case 'upload':
+        // {filename, content (base64), mimeType} → {path}, sent back in the
+        // message's attachments; images go through the protocol, other files
+        // to the inbox
+        if (method !== 'POST') return err(405, 'method not allowed')
+        return uploads.handle(method, p, body)
       case 'permission-mode':
         // Old miniprogram versions send this automatically — no-op success
         // keeps them quiet; ZCode permission mode is desktop-owned.
         return method === 'POST' ? ok({ ok: true }) : err(405, 'method not allowed')
+      case 'file':
+        // 预览 on an Edit / Write card: the file as it is on disk now
+        if (method !== 'GET') return err(405, 'method not allowed')
+        return zcodeStore.readFile(id, query.path)
+          .then(data => ok({ success: true, data }))
+          .catch(e => err(e.status || 500, e.message))
       default:
         return err(400, '该操作暂不支持 ZCode 会话（引擎读 + 中继发之外的能力开发中）')
     }
@@ -200,21 +316,38 @@ function handleRest(method, p, body, query = {}) {
   return null   // hub session — caller proxies unchanged
 }
 
-/** spawn-session routing; returns a promise of {sessionId} or throws. */
-async function spawn(provider, dir) {
+/**
+ * spawn-session routing; returns a promise of {sessionId} or throws.
+ * `options.personaId` is the role a Deva session starts as.
+ */
+async function spawn(provider, dir, options) {
   if (provider === 'codex') return live.spawnSession(dir)
   if (provider === 'zcode') return zcodeLive.createSession()
+  if (provider === 'deva') {
+    const want = options && typeof options.personaId === 'string' ? options.personaId : ''
+    const list = deva.personas()
+    // Deva would refuse a role that has been switched off — say so here
+    if (want && !list.some(p => p.id === want)) throw new Error('这个角色在 Deva 里未启用，请重新选择')
+    // No role named → 小码酱
+    return devaLive.createSession(want || deva.defaultPersona(list))
+  }
   throw new Error(`agent ${provider} 暂不支持从手机创建会话`)
 }
 
-/** Wire the live adapter's change notifications into the SSE broadcast. */
-function onSessionEvent(cb) { live.onSessionEvent(cb) }
+/** Bring up the agent channels that stay connected for the daemon's lifetime. */
+function startLive() { devaLive.start() }
+
+/** Wire the live adapters' change notifications into the SSE broadcast. */
+function onSessionEvent(cb) { live.onSessionEvent(cb); zcodeLive.onSessionEvent(cb); devaLive.onSessionEvent(cb) }
 
 module.exports = {
   providers,
   agentSessions,
   mergeSessionLists,
   handleRest,
+  handleUpload: uploads.handle,
+  handleFs: computerFiles.handle,
   spawn,
+  startLive,
   onSessionEvent,
 }

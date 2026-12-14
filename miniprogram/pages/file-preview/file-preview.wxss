@@ -1,0 +1,93 @@
+/* 文件预览页 — 纯文本 / 代码查看，没有壁纸 */
+
+.fp-page {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--bg-base);
+}
+
+.fp-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 24rpx;
+  box-sizing: border-box;
+}
+
+.fp-text {
+  display: block;
+  font-family: 'SF Mono', Menlo, Monaco, 'Courier New', monospace;
+  font-size: 24rpx;
+  line-height: 1.65;
+  color: var(--text-1);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.fp-note {
+  margin-top: 16rpx;
+  font-size: 24rpx;
+  color: var(--text-3);
+}
+
+/* ── 失效状态 ── */
+.fp-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100vh;
+  gap: 16rpx;
+}
+
+.fp-empty-title {
+  font-size: 30rpx;
+  color: var(--text-1);
+}
+
+.fp-empty-hint {
+  font-size: 26rpx;
+  color: var(--text-3);
+}
+
+/* ── 底栏 ── */
+.fp-bar {
+  display: flex;
+  align-items: center;
+  gap: 16rpx;
+  padding: 16rpx 24rpx;
+  padding-bottom: calc(16rpx + env(safe-area-inset-bottom));
+  border-top: 1rpx solid var(--border-1);
+  background: var(--bg-1);
+}
+
+.fp-path {
+  flex: 1;
+  min-width: 0;
+}
+
+.fp-path-text {
+  display: block;
+  font-size: 22rpx;
+  color: var(--text-3);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.fp-path-hover {
+  opacity: 0.6;
+}
+
+.fp-copy {
+  flex-shrink: 0;
+  padding: 12rpx 28rpx;
+  border-radius: var(--r-pill);
+  background: var(--primary-bg);
+  color: var(--primary);
+  font-size: 26rpx;
+}
+
+.fp-copy-hover {
+  background: var(--bg-active);
+}

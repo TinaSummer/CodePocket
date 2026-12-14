@@ -86,6 +86,7 @@ if ! command -v bun &>/dev/null; then
 fi
 
 echo "  Bun: $(bun --version)"
+BUN_PATH=$(command -v bun)
 
 # ── 3. 独立用户 + 目录 ──
 
@@ -98,7 +99,7 @@ else
   echo "  用户 $RELAY_USER 已存在"
 fi
 
-sudo mkdir -p "$INSTALL_DIR/src"
+sudo mkdir -p "$INSTALL_DIR/src" "$INSTALL_DIR/data" "$INSTALL_DIR/bin"
 
 # Copy relay source from local project
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -121,19 +122,31 @@ PKGJSON
   exit 1
 fi
 
-cd "$INSTALL_DIR" && bun install --production
+# INSTALL_DIR was created by root above: without sudo a non-root invocation
+# cannot create node_modules here (EACCES) and the script dies in this step.
+# Hand the directory to the service user and run the install AS that user —
+# as root, every dependency's install script would run with root privileges.
 sudo chown -R "$RELAY_USER:$RELAY_USER" "$INSTALL_DIR"
+
+# The service runs as its own user under ProtectHome=true, which hides /home,
+# /root and /run/user — a bun installed there (where the installer above puts
+# it) could not be executed (status 203/EXEC). Ship a root-owned copy instead
+# (after the chown, so it stays root's). The install runs that copy too: the
+# service user may not be able to reach the invoking user's home. Its HOME
+# points into the install dir — it has no home of its own, and bun keeps its
+# download cache under $HOME.
+sudo install -m 755 "$BUN_PATH" "$INSTALL_DIR/bin/bun"
+cd "$INSTALL_DIR" && sudo -u "$RELAY_USER" env HOME="$INSTALL_DIR" "$INSTALL_DIR/bin/bun" install --production
 
 # ── 4. Relay systemd 服务 ──
 
 echo "[4/6] 配置 Relay 服务..."
 
-BUN_PATH=$(command -v bun)
-
 # Store key in env file (root-only readable)
 sudo tee "/etc/codepocket-relay.env" > /dev/null <<EOF
 RELAY_PORT=$RELAY_PORT
 RELAY_KEYS=$RELAY_KEYS
+DATA_DIR=$INSTALL_DIR/data
 NODE_ENV=production
 EOF
 sudo chmod 600 /etc/codepocket-relay.env
@@ -149,12 +162,15 @@ Type=simple
 User=$RELAY_USER
 Group=$RELAY_USER
 WorkingDirectory=$INSTALL_DIR
-ExecStart=$BUN_PATH run src/index.js
+ExecStart=$INSTALL_DIR/bin/bun run src/index.js
 Restart=always
 RestartSec=3
 EnvironmentFile=/etc/codepocket-relay.env
 NoNewPrivileges=true
 ProtectSystem=strict
+# strict mounts the whole filesystem read-only — keys.json lives in DATA_DIR,
+# which must stay writable or no relay key can ever be created or matched
+ReadWritePaths=$INSTALL_DIR/data
 ProtectHome=true
 PrivateTmp=true
 
@@ -164,6 +180,7 @@ EOF
 
 sudo systemctl daemon-reload
 sudo systemctl enable codepocket-relay
+RESTART_AT=$(date '+%Y-%m-%d %H:%M:%S')
 sudo systemctl restart codepocket-relay
 
 echo "  Relay 服务已启动 (用户: $RELAY_USER, 仅 127.0.0.1:$RELAY_PORT)"
@@ -190,12 +207,21 @@ if [[ -z "$SSL_CERT" || -z "$SSL_KEY" ]]; then
     fi
   fi
 
-  # HTTP-only config first for certbot verification
+  # HTTP-only config first for certbot verification. It already sets the
+  # client-IP headers the final config below sets: the relay buckets its rate
+  # limits by X-Real-IP, and nginx only overwrites that header when told to —
+  # without this a client-supplied value passes straight through for as long
+  # as the site stays in HTTP mode.
   sudo tee /etc/nginx/sites-available/$DOMAIN > /dev/null <<EOF
 server {
     listen 80;
     server_name $DOMAIN;
-    location / { proxy_pass http://127.0.0.1:$RELAY_PORT; }
+    location / {
+        proxy_pass http://127.0.0.1:$RELAY_PORT;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    }
 }
 EOF
   sudo ln -sf /etc/nginx/sites-available/$DOMAIN /etc/nginx/sites-enabled/$DOMAIN
@@ -275,7 +301,16 @@ if systemctl is-active --quiet codepocket-relay; then
 else
   echo "  ✗ relay 服务未启动 — 查日志:"
   echo "    sudo journalctl -u codepocket-relay -n 30 --no-pager"
-  echo "  常见原因: /etc/codepocket-relay.env 里变量名拼错(必须是 RELAY_KEYS 不是 RELAY_KEY)"
+  echo "  常见原因: /etc/codepocket-relay.env 里变量名拼错(必须是 RELAY_KEYS 不是 RELAY_KEY),"
+  echo "            或 $INSTALL_DIR/bin/bun 不可执行(status=203/EXEC)"
+  CHECKS_OK=false
+fi
+
+# 6.1.1 服务在跑 ≠ 能用:写不了 keys.json(沙箱没放开 DATA_DIR)只会打一行 [FATAL],
+# 之后所有 key 都无效。只看本次启动以来的日志,避免旧记录误报。
+if sudo journalctl -u codepocket-relay --since "$RESTART_AT" --no-pager 2>/dev/null | grep -q "\[FATAL\]"; then
+  echo "  ✗ relay 启动日志里有 [FATAL] — 多半是 DATA_DIR 不可写(检查 unit 里的 ReadWritePaths):"
+  echo "    sudo journalctl -u codepocket-relay --since \"$RESTART_AT\" --no-pager | grep FATAL"
   CHECKS_OK=false
 fi
 

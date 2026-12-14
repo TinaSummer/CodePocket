@@ -1,0 +1,119 @@
+/* 电脑文件 — the computer's folders, one level per screen */
+.cf-page {
+  min-height: 100vh;
+  background: var(--bg-base);
+}
+
+/* Folder header: stays on top while a long listing scrolls */
+.cf-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 8rpx;
+  padding: 16rpx 24rpx;
+  background: var(--bg-base);
+  border-bottom: 1rpx solid var(--border-2);
+}
+
+.cf-up {
+  display: flex;
+  align-items: center;
+  gap: 8rpx;
+  font-size: 26rpx;
+  color: var(--primary);
+}
+
+.cf-up-icon {
+  font-size: 30rpx;
+  font-weight: 600;
+}
+
+.cf-path {
+  font-size: 22rpx;
+  color: var(--text-3);
+  word-break: break-all;
+}
+
+.cf-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24rpx;
+  padding: 160rpx 48rpx;
+  font-size: 26rpx;
+  color: var(--text-3);
+}
+
+.cf-error {
+  color: var(--danger);
+  text-align: center;
+}
+
+.cf-retry {
+  padding: 12rpx 44rpx;
+  border-radius: var(--r-pill);
+  background: var(--primary-bg);
+  color: var(--primary);
+}
+
+.cf-row {
+  display: flex;
+  align-items: center;
+  gap: 20rpx;
+  padding: 20rpx 24rpx;
+  border-bottom: 1rpx solid var(--border-2);
+}
+
+.cf-row-hover {
+  background: var(--bg-hover);
+}
+
+.cf-icon-dir {
+  flex-shrink: 0;
+  font-size: 40rpx;
+  line-height: 1;
+}
+
+/* Files wear their extension where a folder wears its icon */
+.cf-icon-file {
+  flex-shrink: 0;
+  min-width: 76rpx;
+  padding: 10rpx;
+  border-radius: 8rpx;
+  background: var(--primary-bg);
+  color: var(--primary);
+  font-size: 18rpx;
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: center;
+  overflow: hidden;
+}
+
+.cf-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4rpx;
+}
+
+.cf-name {
+  font-size: 28rpx;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-sub {
+  font-size: 22rpx;
+  color: var(--text-3);
+}
+
+.cf-arrow {
+  flex-shrink: 0;
+  font-size: 40rpx;
+  color: var(--text-4);
+}

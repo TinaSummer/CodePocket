@@ -20,6 +20,8 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 
+const computerFiles = require('./computerFiles')
+
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const SESSIONS_DIR = path.join(CODEX_HOME, 'sessions')
 const PROVIDER = 'codex'
@@ -323,6 +325,32 @@ function sessionDetail(sessionIdStr, live) {
   }
 }
 
+// ── files for the phone (the 预览 button on a tool card) ──
+
+/** The folder the session runs in (session_meta.cwd), or null. */
+function sessionDirectory(sessionIdStr) {
+  if (!isCodexSession(sessionIdStr)) return null
+  const file = findRolloutFile(rawId(sessionIdStr))
+  const meta = file ? readMeta(file) : null
+  return (meta && typeof meta.cwd === 'string' && meta.cwd) || null
+}
+
+/**
+ * A file in the shape of the hub's /file route: a path from a tool input —
+ * a relative one is against the session's folder — under the boundary every
+ * agent shares (computerFiles).
+ */
+async function readFile(sessionIdStr, requested) {
+  let file = requested
+  const expanded = typeof file === 'string' ? file.replace(/^~(?=$|[\\/])/, os.homedir()) : ''
+  if (expanded && !path.isAbsolute(expanded)) {
+    const dir = sessionDirectory(sessionIdStr)
+    if (!dir) throw Object.assign(new Error('相对路径需要该会话的工作目录'), { status: 400 })
+    file = path.resolve(dir, file)
+  }
+  return computerFiles.read(file)
+}
+
 module.exports = {
   isCodexSession,
   sessionId,
@@ -331,6 +359,8 @@ module.exports = {
   sessionRows,
   readMessages,
   sessionDetail,
+  sessionDirectory,
+  readFile,
   READONLY_CAPS,
   CODEX_HOME,
 }

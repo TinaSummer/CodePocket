@@ -14,6 +14,8 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 
+const { userAttachmentNames } = require('./zcodeStore')
+
 const ENGINE_CANDIDATES = [
   '/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs',
 ]
@@ -38,46 +40,86 @@ let readyWaiters = []
 let starting = null
 let lastActivity = 0
 
+function engineCwd() {
+  // spawn() fails with ENOENT when cwd doesn't exist — ~/work is the usual
+  // projects root, but nothing guarantees it exists on other machines
+  const work = path.join(os.homedir(), 'work')
+  try { if (fs.statSync(work).isDirectory()) return work } catch {}
+  return os.homedir()
+}
+
+/** Fail every in-flight request and startup waiter with `message`. */
+function failAll(message) {
+  for (const cb of pending.values()) cb.reject(new Error(message))
+  pending.clear()
+  const waiters = readyWaiters; readyWaiters = []
+  for (const w of waiters) w(new Error(message))
+}
+
+async function startEngine() {
+  const engine = findEngine()
+  if (!engine) throw new Error('未找到 ZCode 引擎（需要安装 ZCode 桌面端）')
+  if (!fs.existsSync(BUILTIN_CFG)) throw new Error('未找到 ZCode 内置 provider 配置')
+
+  const child = proc = spawn('node', [engine, 'app-server'], {
+    stdio: ['pipe', 'pipe', 'ignore'],
+    env: { ...process.env, ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: BUILTIN_CFG },
+    cwd: engineCwd(),
+  })
+  storageReady = false
+  child.stdout.on('data', (c) => {
+    stdoutBuf += c
+    let nl
+    while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+      const line = stdoutBuf.slice(0, nl).trim()
+      stdoutBuf = stdoutBuf.slice(nl + 1)
+      if (!line) continue
+      let m
+      try { m = JSON.parse(line) } catch { continue }
+      handleMessage(m)
+    }
+  })
+  // Only the engine that is still current may reset the shared state: a
+  // superseded one (its startup failed and it was killed) reports its exit
+  // later, and that must not take its successor down with it.
+  //
+  // Spawn failures (missing cwd, node not on PATH) arrive as an 'error' event
+  // — unhandled, that event would take the whole connector process down.
+  child.on('error', (err) => {
+    if (proc !== child) return
+    proc = null
+    failAll(`ZCode 引擎无法启动: ${err.message}`)
+    try { child.kill() } catch {}
+  })
+  child.on('exit', () => {
+    if (proc !== child) return
+    proc = null
+    storageReady = false
+    failAll('ZCode 引擎已退出')
+  })
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('ZCode 引擎启动超时')), 30000)
+      readyWaiters.push((err) => { clearTimeout(timer); err ? reject(err) : resolve() })
+    })
+  } catch (e) {
+    // Leave nothing half-started behind, so the next call retries from scratch
+    child.stdout.removeAllListeners('data')
+    try { child.kill() } catch {}
+    if (proc === child) proc = null
+    throw e
+  }
+}
+
 function ensureEngine() {
   if (proc && storageReady) return Promise.resolve()
   if (starting) return starting
-  starting = (async () => {
-    const engine = findEngine()
-    if (!engine) throw new Error('未找到 ZCode 引擎（需要安装 ZCode 桌面端）')
-    if (!fs.existsSync(BUILTIN_CFG)) throw new Error('未找到 ZCode 内置 provider 配置')
-
-    const child = proc = spawn('node', [engine, 'app-server'], {
-      stdio: ['pipe', 'pipe', 'ignore'],
-      env: { ...process.env, ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: BUILTIN_CFG },
-      cwd: path.join(os.homedir(), 'work') || os.homedir(),
-    })
-    storageReady = false
-    child.stdout.on('data', (c) => {
-      stdoutBuf += c
-      let nl
-      while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
-        const line = stdoutBuf.slice(0, nl).trim()
-        stdoutBuf = stdoutBuf.slice(nl + 1)
-        if (!line) continue
-        let m
-        try { m = JSON.parse(line) } catch { continue }
-        handleMessage(m)
-      }
-    })
-    child.on('exit', () => {
-      proc = null
-      storageReady = false
-      starting = null
-      for (const cb of pending.values()) cb.reject(new Error('ZCode 引擎已退出'))
-      pending.clear()
-    })
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('ZCode 引擎启动超时')), 30000)
-      readyWaiters.push(() => { clearTimeout(timer); resolve() })
-    })
-    starting = null
-  })()
-  return starting
+  const attempt = startEngine()
+  starting = attempt
+  // Clear once settled either way: a failed start must not poison later calls
+  const settle = () => { if (starting === attempt) starting = null }
+  attempt.then(settle, settle)
+  return attempt
 }
 
 function handleMessage(m) {
@@ -100,7 +142,10 @@ function handleMessage(m) {
     // runtime preferences (-32601 triggers engine-side defaults); ack others empty.
     if (m.id !== undefined) {
       const isPrefs = m.method.includes('RuntimePreferences')
-      send({ id: m.id, error: isPrefs ? { code: -32601, message: 'compat fallback' } : undefined, ...(isPrefs ? {} : { result: {} }) })
+      // Runs inside the stdout handler: a throw here would be uncaught
+      try {
+        send({ id: m.id, error: isPrefs ? { code: -32601, message: 'compat fallback' } : undefined, ...(isPrefs ? {} : { result: {} }) })
+      } catch {}
     }
   }
 }
@@ -186,8 +231,9 @@ function normalizeOne(m) {
 
   if (role === 'user') {
     const text = parts.filter(p => p && !p.synthetic && typeof p.text === 'string' && p.text.trim()).map(p => p.text).join('\n')
-    if (!text) return null
-    return envelope(id, undefined, 'user', [{ type: 'text', text }])
+    const attached = userAttachmentNames(info)   // same annotation as the store's read path
+    if (!text && !attached.length) return null
+    return envelope(id, undefined, 'user', [{ type: 'text', text: [text, ...attached.map(name => `📎 ${name}`)].filter(Boolean).join('\n') }])
   }
 
   const blocks = []

@@ -101,7 +101,7 @@
         <text class="ts-title">连接问题排查</text>
         <text class="ts-close" bindtap="onHideTroubleshoot">✕</text>
       </view>
-      <scroll-view scrollY class="ts-body">
+      <scroll-view scroll-y class="ts-body">
         <view class="ts-section">
           <text class="ts-section-title">1. 检查 Key 是否一致</text>
           <text class="ts-hint">小程序 Key：</text>

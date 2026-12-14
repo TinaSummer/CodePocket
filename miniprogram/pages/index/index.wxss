@@ -158,23 +158,35 @@
   margin-bottom: 24rpx;
 }
 
-/* Provider filter chips — horizontal scroll row above the session list */
+/* Provider filter chips — compact horizontal scroll row above the session list */
 .filter-chips {
-  display: flex;
-  flex-wrap: nowrap;
-  padding: 8rpx 30rpx 20rpx;
+  width: 100%;
+  margin: 8rpx 0 20rpx;
   white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.filter-chips-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 14rpx;
+  padding: 4rpx 0;
 }
 
 .filter-chip {
   display: inline-flex;
-  padding: 10rpx 28rpx;
+  align-items: center;
+  justify-content: center;
+  height: 56rpx;
+  padding: 0 26rpx;
   border-radius: var(--r-pill);
   font-size: 24rpx;
+  line-height: 1;
   font-weight: 500;
   background: var(--bg-2);
   color: var(--text-2);
-  margin-right: 16rpx;
+  flex-shrink: 0;
+  box-sizing: border-box;
 }
 
 .filter-chip.selected {
@@ -192,19 +204,40 @@
 }
 
 .ns-provider-pill {
-  padding: 10rpx 30rpx;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 56rpx;
+  padding: 0 28rpx;
   border-radius: var(--r-pill);
   font-size: 24rpx;
+  line-height: 1;
   font-weight: 500;
   background: var(--bg-2);
   color: var(--text-2);
   transition: background 0.15s ease, color 0.15s ease;
+  box-sizing: border-box;
 }
 
 .ns-provider-pill.selected {
   background: var(--primary-bg);
   color: var(--primary);
   font-weight: 600;
+}
+
+/* Role picker — the agent pills again, with a lead-in label on the same line */
+.ns-persona-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16rpx;
+  margin-bottom: 24rpx;
+}
+
+.ns-persona-label {
+  flex-shrink: 0;
+  font-size: 24rpx;
+  color: var(--text-3);
 }
 
 .ns-input {

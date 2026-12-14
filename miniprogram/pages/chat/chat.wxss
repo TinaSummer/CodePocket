@@ -6,7 +6,9 @@
 .chat-page {
   display: flex;
   flex-direction: column;
+  width: 100%;
   height: 100vh;
+  overflow-x: hidden;
   position: relative;
   background: var(--bg-base);
 }
@@ -53,6 +55,9 @@
 
 .chat-messages {
   flex: 1;
+  width: 100%;
+  box-sizing: border-box;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 20rpx 24rpx;
   padding-bottom: 40rpx;
@@ -131,6 +136,7 @@
    Messages
    ═══════════════════════════════════ */
 .msg {
+  width: 100%;
   margin-bottom: 24rpx;
   padding: 0 16rpx;
   box-sizing: border-box;
@@ -140,14 +146,14 @@
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  padding: 0 24rpx 0 0;
+  padding: 0 16rpx 0 0;
 }
 
 .msg.agent {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  padding: 0 40rpx 0 16rpx;
+  padding: 0 16rpx;
 }
 
 /* ── Agent message blocks container ── */
@@ -183,6 +189,21 @@
   position: relative;
 }
 
+/* Intermediate narration text before the final reply: visible, softly muted */
+.msg-text-block.msg-inter-text {
+  margin: 8rpx 0 12rpx;
+  padding: 6rpx 0 6rpx 16rpx;
+  border-left: 4rpx solid var(--border-1);
+  opacity: 0.78;
+}
+
+.msg-text-block.msg-inter-text .msg-text,
+.msg-text-block.msg-inter-text .list-text {
+  font-size: 25rpx;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+
 .msg-content {
   max-width: 100%;
   overflow: hidden;
@@ -197,6 +218,7 @@
   line-height: 1.75;
   color: var(--text-1);
   word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .msg-heading {
@@ -206,10 +228,13 @@
   margin-top: 20rpx;
   margin-bottom: 8rpx;
   line-height: 1.5;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 /* ── Markdown table ── */
 .msg-table {
+  display: block;
   width: 100%;
   margin: 12rpx 0;
   overflow-x: auto;
@@ -224,6 +249,8 @@
   font-size: 28rpx;
   line-height: 1.7;
   color: var(--text-1);
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .list-dot {
@@ -234,9 +261,12 @@
 
 .list-text {
   flex: 1;
+  min-width: 0;
   font-size: 28rpx;
   line-height: 1.7;
   color: var(--text-1);
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 /* ── Code blocks ── */
@@ -1083,6 +1113,17 @@
   width: 240rpx;
 }
 
+/* Sent, waiting behind the answer that is running (under the bubble) */
+.msg-queued {
+  display: flex;
+  align-items: center;
+  gap: 8rpx;
+  margin-top: 6rpx;
+  padding: 0 8rpx;
+  font-size: 20rpx;
+  color: var(--text-3);
+}
+
 /* ═══════════════════════════════════
    Timestamp (tap to show/hide)
    ═══════════════════════════════════ */
@@ -1149,13 +1190,6 @@
   font-weight: 500;
 }
 
-.thinking-timer {
-  font-size: 22rpx;
-  color: var(--text-3);
-  font-family: 'SF Mono', Menlo, Monaco, 'Courier New', monospace;
-  min-width: 36rpx;
-}
-
 /* ── Compact progress bar ── */
 .compact-bar {
   position: relative;
@@ -1220,7 +1254,11 @@
   right: auto;
   flex-shrink: 0;
   display: flex;
-  align-items: flex-end;
+  /* Centered on the field, unconditionally. The native textarea's rendered
+     height is the platform's call (≈97rpx on iPhone vs the 78rpx this sheet
+     implies), so bottom alignment plus a fixed offset never lines up, and
+     bindlinechange's lineCount is not reliable enough to switch on. */
+  align-items: center;
   gap: 12rpx;
   padding: 16rpx 24rpx;
   padding-bottom: calc(16rpx + env(safe-area-inset-bottom));
@@ -1398,6 +1436,46 @@
 .action-icon-image { background: rgba(56, 136, 255, 0.1); }
 .action-icon-shortcut { background: rgba(232, 133, 61, 0.1); }
 .action-icon-export { background: rgba(102, 126, 234, 0.1); }
+.action-icon-file { background: rgba(0, 180, 42, 0.1); }
+.action-icon-computer { background: rgba(20, 201, 201, 0.12); }
+
+/* Folder icon: a tab on a body */
+.aicon-folder {
+  position: relative;
+  width: 32rpx; height: 24rpx;
+  margin-top: 6rpx;
+  border: 3rpx solid #14c9c9;
+  border-radius: 4rpx;
+  box-sizing: border-box;
+}
+.aicon-folder::before {
+  content: '';
+  position: absolute;
+  top: -9rpx; left: -3rpx;
+  width: 14rpx; height: 6rpx;
+  border: 3rpx solid #14c9c9;
+  border-bottom: none;
+  border-radius: 4rpx 4rpx 0 0;
+  box-sizing: border-box;
+}
+
+/* File icon: a sheet with two lines of text */
+.aicon-file {
+  width: 26rpx; height: 32rpx;
+  border: 3rpx solid var(--success);
+  border-radius: 6rpx;
+  position: relative;
+  box-sizing: border-box;
+}
+.aicon-file::before {
+  content: '';
+  position: absolute;
+  left: 5rpx; right: 5rpx; top: 9rpx;
+  height: 3rpx;
+  border-radius: 2rpx;
+  background: var(--success);
+  box-shadow: 0 8rpx 0 var(--success);
+}
 .action-icon-yolo { background: rgba(245, 63, 63, 0.08); }
 .action-icon-yolo.active { background: rgba(245, 63, 63, 0.15); }
 
@@ -1646,6 +1724,108 @@
   box-sizing: border-box;
 }
 
+/* ── Files: the attachment strip again, with chips instead of thumbnails ── */
+.file-preview-bar {
+  height: auto;
+}
+
+.upload-note {
+  flex-shrink: 0;
+  padding: 10rpx 32rpx;
+  font-size: 22rpx;
+  color: var(--text-3);
+  background: var(--bg-1);
+}
+
+.file-chip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14rpx;
+  flex-shrink: 0;
+  max-width: 440rpx;
+  margin-right: 10rpx;
+  padding: 16rpx 40rpx 16rpx 16rpx;
+  border-radius: var(--r-md);
+  background: var(--bg-base);
+  border: 1rpx solid var(--border-1);
+  box-sizing: border-box;
+}
+
+.file-chip-ext,
+.msg-file-ext {
+  flex-shrink: 0;
+  min-width: 60rpx;
+  max-width: 150rpx;
+  padding: 6rpx 8rpx;
+  border-radius: 8rpx;
+  background: var(--primary-bg);
+  color: var(--primary);
+  font-size: 18rpx;
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: center;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.file-chip-meta,
+.msg-file-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.file-chip-name,
+.msg-file-name {
+  font-size: 24rpx;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-chip-size,
+.msg-file-size {
+  margin-top: 4rpx;
+  font-size: 20rpx;
+  color: var(--text-3);
+}
+
+/* A file inside a sent message — sits where a picture would */
+.msg-file {
+  display: flex;
+  align-items: center;
+  gap: 14rpx;
+  max-width: 440rpx;
+  margin-bottom: 8rpx;
+  padding: 16rpx 20rpx;
+  border-radius: 20rpx 6rpx 20rpx 20rpx;
+  background: var(--bg-2);
+  box-sizing: border-box;
+}
+
+/* A file the agent produced — under the reply, outside the process section */
+.msg-files {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8rpx;
+  margin: 12rpx 16rpx 0;
+}
+
+.msg-file-agent {
+  max-width: 100%;
+  margin-bottom: 0;
+  border-radius: 6rpx 20rpx 20rpx 20rpx;
+  background: var(--bg-base);
+  border: 1rpx solid var(--border-1);
+}
+
+.msg-file-agent-hover {
+  background: var(--bg-2);
+}
+
 /* ═══════════════════════════════════
    Wallpaper-aware color overrides
    ═══════════════════════════════════ */
@@ -1778,11 +1958,15 @@
 .chat-page.dark-wallpaper .thinking-text {
   color: rgba(255, 255, 255, 0.7);
 }
-.chat-page.dark-wallpaper .thinking-timer {
-  color: rgba(255, 255, 255, 0.45);
-}
 .chat-page.dark-wallpaper .msg-text {
   color: rgba(255, 255, 255, 0.9);
+}
+.chat-page.dark-wallpaper .msg-text-block.msg-inter-text {
+  border-left-color: rgba(255, 255, 255, 0.18);
+}
+.chat-page.dark-wallpaper .msg-text-block.msg-inter-text .msg-text,
+.chat-page.dark-wallpaper .msg-text-block.msg-inter-text .list-text {
+  color: rgba(255, 255, 255, 0.65);
 }
 .chat-page.dark-wallpaper .msg-heading {
   color: rgba(255, 255, 255, 0.95);
@@ -1839,6 +2023,9 @@
 }
 .chat-page.dark-wallpaper .msg-time {
   color: rgba(255, 255, 255, 0.3);
+}
+.chat-page.dark-wallpaper .msg-queued {
+  color: rgba(255, 255, 255, 0.45);
 }
 .chat-page.dark-wallpaper .perm-card {
   background: rgba(80, 60, 20, 0.3);

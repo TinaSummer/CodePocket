@@ -8,15 +8,16 @@
 
 - **远程对话** — 手机上发送消息、查看 Markdown 渲染结果、实时流式输出
 - **会话管理** — 查看所有 AI 编程会话，新建/恢复/终止会话
+- **多 Agent** — Codex、ZCode、Deva 的会话也能在小程序里统一查看和操作（需要电脑上装有对应客户端；Deva 需先配对，见 [Connector 说明](connector/README.md#可选deva-桌面端)）
 - **权限审批** — 一键批准/拒绝 Claude 的工具调用请求
 - **YOLO 模式** — 自动批准所有权限请求，无人值守
 - **工具箱** — 日历、Todo、GPS 轨迹、快捷指令、AI 识图
 - **文件预览** — 在线预览 Claude 生成的代码和文件
 - **分享对话** — 一键导出对话记录，生成分享链接
 - **Daemon 模式** — 后台常驻运行，开机自启
-- **自部署 Relay** — 用户可部署自己的 Relay 服务器，小程序中填入地址即可使用
-- **端到端加密** — X25519 + XSalsa20-Poly1305，Relay 服务器只转发密文，无法解密内容
-- **代理支持** — 自动识别 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量，公司网络可用
+- **自部署 Relay** — 用户可部署自己的 Relay 服务器，用自己的 AppID 运行小程序、填入地址即可使用
+- **传输安全** — 小程序与 CLI 到 Relay 的连接均为 WSS（TLS）；不做应用层端到端加密，介意数据经过第三方可自部署 Relay
+- **代理支持** — 设置 `CODEPOCKET_USE_PROXY=1` 后走 `HTTPS_PROXY` / `HTTP_PROXY`，公司网络可用
 
 ## 快速开始
 
@@ -40,7 +41,7 @@ codepocket
 # 首次带 Key 启动
 codepocket --key YOUR_KEY
 
-# 自定义 Relay 地址（指向你自部署的 Relay）
+# 自定义 Relay 地址（指向你自部署的 Relay；地址随 Key 保存，之后只需 codepocket）
 codepocket --relay wss://your-domain.com/ws --key YOUR_KEY
 
 # 短命令
@@ -69,11 +70,27 @@ codepocket status             # 查看运行状态
 |---|---|
 | `RELAY_WS_URL` | Relay 服务器 WebSocket 地址 |
 | `CPKT_HUB_URL` | Hub 服务地址（默认 `http://127.0.0.1:3006`） |
-| `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | 代理地址（公司网络环境下使用） |
+| `CODEPOCKET_USE_PROXY` | 设为 `1` 时连接 Relay / `install-hub` 下载才走代理（默认直连） |
+| `CODEPOCKET_NO_MCP` | 设为 `1` 时不向 Claude Code 注册手机工具，并移除之前注册的 `codepocket-phone` |
+| `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | 代理地址（需同时设置 `CODEPOCKET_USE_PROXY=1`） |
+
+### 手机工具
+
+CLI 启动时会执行 `claude mcp add -s user`，把本机的 MCP 服务 `codepocket-phone`（`http://127.0.0.1:<端口>/sse`）注册进 Claude Code。Claude 由此拿到 `phone_calendar_add`、`phone_todo_add`、`phone_clipboard_write` 等工具，每次调用都会先在手机上弹窗确认。注册项保存在 `~/.claude.json`，端口变化时自动更新。
+
+这是用户级注册：这台电脑上所有的 Claude Code 会话都会带上这些工具，不只是通过 CodePocket 启动的。后台服务没在运行时，会话里这个 MCP 服务会连接失败。
+
+不想要的话，在启动 CLI 的终端里设置 `CODEPOCKET_NO_MCP=1`（守护进程会继承这个环境变量）：不再注册，并移除之前注册的 `codepocket-phone`。也可以只移除一次（下次启动 CLI 会重新注册，除非设了该变量）：
+
+```bash
+claude mcp remove codepocket-phone -s user
+```
 
 ## 自部署 Relay
 
 默认情况下小程序连接作者托管的 Relay 服务。如果你希望自己部署一份（数据完全自有），仓库提供了部署脚本。
+
+> 前提：微信小程序只能连接在它后台登记过的域名，所以已发布的 CodePocket 小程序连不到你自部署的 Relay。自部署需要同时用你自己的 AppID（或测试号）运行一份小程序，并把 Relay 域名（需已备案）登记为它的 socket 合法域名，见 [本地开发](#本地开发)。
 
 ### 一键部署 (Nginx + systemd)
 
@@ -106,7 +123,7 @@ codepocket --relay wss://relay.your-domain.com/ws --key <小程序显示的Key>
 ### 其他部署方式
 
 - 宝塔面板:参考 [docs/deploy-baota.md](docs/deploy-baota.md)
-- Docker / Caddy:参考 [docker-compose.yml](docker-compose.yml) 和 [Caddyfile](Caddyfile)
+- Docker / Caddy：[docker-compose.yml](docker-compose.yml) 和 [Caddyfile](Caddyfile) 是早期「Hub + SSE→WS 代理」直连架构的遗留配置，不适用于当前的 Relay 架构，仅供参考
 
 ## 项目结构
 
@@ -117,11 +134,11 @@ CodePocket/
 │   └── src/          # MCP server、connector 逻辑
 ├── miniprogram/      # 微信小程序客户端 (已上架，可用测试号本地调试)
 ├── relay/            # Relay 中继服务器 (Bun + Hono)
-├── proxy/            # SSE→WebSocket 代理
+├── proxy/            # SSE→WebSocket 代理（旧架构遗留）
 ├── docs/             # 部署文档 (deploy-baota.md 等)
 ├── deploy-relay.sh   # Relay 一键部署脚本
-├── docker-compose.yml # Docker 部署
-└── Caddyfile         # Caddy 反代配置
+├── docker-compose.yml # Docker 部署（旧架构遗留）
+└── Caddyfile         # Caddy 反代配置（旧架构遗留）
 ```
 
 > Hub 二进制 (`cpkt-hub`) 通过 `packages/<platform>/bin/` 平台子包随 npm 一起分发，源码不在仓库内。如需手动重装，运行 `codepocket install-hub` 从 GitHub Releases 下载。
@@ -155,15 +172,11 @@ Relay 是纯转发中间人，负责路由消息。CLI 和小程序通过 Relay 
 
 ## 安全
 
-### 端到端加密（自 v2.6.1 起）
+### 传输安全
 
-所有经由 Relay 转发的业务消息都端到端加密，Relay 服务器**只看到密文**：
+小程序 ↔ Relay ↔ CLI 两段连接都走 WSS（TLS），链路上的第三方无法窃听或篡改。当前版本**不做应用层端到端加密**：Relay 转发的是明文业务消息，会话内容、文件读取、命令输出对 Relay 运营方可见。
 
-- **密钥协商**：CLI 与小程序在配对时通过 Relay 交换 X25519 临时公钥，各自用 `nacl.box.before()` 派生共享密钥。Relay 看到两个公钥但无法算出共享密钥。
-- **加密范围**：会话消息、文件读取、命令输出、SSE 事件、`rest-request`/`spawn-session`/`resume-session`/`list-dir`/`auth-request` 的 body 全部进入 `enc` 信封；只有路由字段（`type`/`requestId`/`status` 等）保持明文。
-- **Nonce 设计**：基于计数器 + 方向标签（CLI→手机以 `0xFF` 开头，手机→CLI 以 `0x00` 开头），在同一把共享密钥下避免重用——这一选择也是为了规避小程序 `wx.getRandomValues` 只能异步调用的限制。
-- **向后兼容**：旧版 peer 不发 `e2ePubKey` 时自动降级为明文，升级不会断链。
-- **重连自动恢复**：hub/CLI/小程序任一重启导致 keypair 轮换后，Relay 在 WebSocket 重连路径上补发双方公钥，下次重连（通常 3 秒内）自动重建 E2E 通道，无需重新配对。详见 [why-codepocket.md](why-codepocket.md#重连时的通道恢复)。
+> v2.6.1 起曾内置应用层端到端加密（X25519 + XSalsa20-Poly1305），现已移除——Relay 链路直接依赖 WSS/TLS，不再做应用层加解密与密钥协商。旧版小程序只在 hub 下发 `e2ePubKey` 时才加密，遇到新版 CLI 会自动降级为明文，升级不需要断链。介意数据经过第三方服务器的话，请[自部署 Relay](#自部署-relay)：Relay 无状态，自部署后数据只经过你自己的服务器。
 
 ### Relay 侧加固
 
@@ -173,6 +186,7 @@ Relay 是纯转发中间人，负责路由消息。CLI 和小程序通过 Relay 
 - 健康检查端点不再暴露连接数/用户数
 - WebSocket 限流按 `X-Forwarded-For` / `X-Real-IP` 真实 IP 分桶，避免单 IP 失败拖全用户下水
 - 配对错误分类：`hub_offline`（电脑还没连）不计入失败次数，新用户首次不再被误 ban
+- 响应只认来源：`rest-response` 等结果只接受请求所路由到的那个 hub 发回，其它已连接的客户端无法伪造
 
 ## 本地开发
 

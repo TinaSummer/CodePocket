@@ -113,7 +113,9 @@ function enrichMessagesWithLocalImages(messages) {
   const now = Date.now()
   const lookup = (att) => {
     if (!att || typeof att !== 'object') return ''
-    for (const key of [att.path, att.filename]) {
+    // A picture from the computer is known by its reference alone: many pictures share a file name
+    const keys = att.remoteImage ? [att.path] : [att.path, att.filename]
+    for (const key of keys) {
       if (!key) continue
       const entry = index[key]
       if (entry && entry.localPath && now - (entry.savedAt || 0) < TTL_MS && localFileExists(entry.localPath)) {
@@ -127,8 +129,13 @@ function enrichMessagesWithLocalImages(messages) {
     if (!msg || !Array.isArray(msg.attachments) || msg.attachments.length === 0) continue
     msg.attachments = msg.attachments
       .map((att) => {
+        // A file chip shows only name and size — it needs no local copy
+        if (att.isImage === false && !att.remoteImage) return att
         const local = lookup(att)
-        if (local) return { ...att, previewUrl: local }
+        // A picture fetched from the computer (utils/remote-images) is an image from now on
+        if (local) return att.remoteImage ? { ...att, previewUrl: local, isImage: true } : { ...att, previewUrl: local }
+        // …and stays a chip until then
+        if (att.remoteImage) return att.previewUrl ? { ...att, previewUrl: '', isImage: false } : att
         // Keep existing valid WeChat previewUrl only if remote/data or still present on local FS
         if (att.previewUrl && /^(wxfile:\/\/|http:\/\/|https:\/\/|data:)/.test(att.previewUrl) && localFileExists(att.previewUrl)) {
           return att

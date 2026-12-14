@@ -18,17 +18,18 @@ const crypto = require('crypto')
 const { HttpsProxyAgent } = require('https-proxy-agent')
 const { startMcpServer, handlePhoneActionResponse: onPhoneActionResponse } = require('../src/mcp-server')
 const agents = require('../src/agents')
+const { throttleTrailing } = require('../src/throttle')
+const { syncRegistration: syncMcpRegistration } = require('../src/mcp-register')
 
 // Agent (codex/zcode) state changes surface as SSE events so the phone
-// refreshes. Throttled: bursts (poll loops, reconnect churn) must not flood
-// the phone with reload-triggering events.
-let _lastAgentBroadcast = 0
-agents.onSessionEvent(() => {
-  const now = Date.now()
-  if (now - _lastAgentBroadcast < 1000) return
-  _lastAgentBroadcast = now
+// refreshes. Throttled: bursts (poll loops, reconnect churn, stream deltas)
+// must not flood the phone with reload-triggering events. Trailing edge: an
+// event inside the window is coalesced into one deferred broadcast, so the
+// last event of a burst (turn finished, relay went ready) is never dropped.
+const AGENT_BROADCAST_INTERVAL = 1000
+agents.onSessionEvent(throttleTrailing(() => {
   sendToRelay({ type: 'sse-event', event: { type: 'session-updated' } })
-})
+}, AGENT_BROADCAST_INTERVAL))
 
 // ── Proxy detection (direct by default; opt-in via CODEPOCKET_USE_PROXY=1) ──
 
@@ -90,20 +91,6 @@ function loadConfig() {
 function saveConfig(cfg) {
   fs.mkdirSync(CONFIG_DIR, { recursive: true })
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2))
-}
-
-function injectMcpConfig(port) {
-  const settingsPath = path.join(os.homedir(), '.claude', 'settings.json')
-  let settings = {}
-  try { settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) } catch {}
-  if (!settings.mcpServers) settings.mcpServers = {}
-  if (settings.mcpServers['codepocket-phone']) return
-  settings.mcpServers['codepocket-phone'] = {
-    type: 'sse',
-    url: `http://127.0.0.1:${port}/sse`,
-  }
-  fs.mkdirSync(path.dirname(settingsPath), { recursive: true })
-  fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2))
 }
 
 // ── Helpers ──
@@ -207,7 +194,8 @@ async function installHub() {
   console.log(`[codepocket] 正在下载 Hub 二进制 (${platformKey})...`)
   console.log(`[codepocket] URL: ${url}`)
 
-  // Use curl for proxy compatibility (HTTPS_PROXY env var)
+  // Use curl for proxy compatibility; like the relay connection, the proxy is
+  // only honored when CODEPOCKET_USE_PROXY=1
   const proxy = detectProxyUrl()
   const curlArgs = ['-L', '--fail', '-o', destPath]
   if (proxy) curlArgs.push('--proxy', proxy)
@@ -328,13 +316,20 @@ if (args[0] === 'logs') {
   const lines = parseInt(args[1]) || 50
   try {
     if (process.platform === 'win32') {
-      // Windows: read last N lines and keep watching
-      const content = fs.readFileSync(logFile, 'utf-8').split('\n').slice(-lines).join('\n')
-      process.stdout.write(content)
+      // Windows has no `tail`: print the last N lines, then follow the file and
+      // emit only lines completed since the previous event (a write can fire
+      // several events, and one event can carry several lines)
+      const all = fs.readFileSync(logFile, 'utf-8').split('\n')
+      let seen = all.length
+      process.stdout.write(all.slice(-lines).join('\n'))
       const watcher = fs.watch(logFile, () => {
         try {
-          const updated = fs.readFileSync(logFile, 'utf-8').split('\n').slice(-1)[0]
-          process.stdout.write(updated + '\n')
+          const current = fs.readFileSync(logFile, 'utf-8').split('\n')
+          // The last element is the (possibly still partial) current line
+          if (current.length > seen) {
+            process.stdout.write(current.slice(seen - 1, current.length - 1).join('\n') + '\n')
+          }
+          seen = current.length
         } catch {}
       })
       process.on('SIGINT', () => { watcher.close(); process.exit(0) })
@@ -356,6 +351,50 @@ if (args[0] === 'status') {
   process.exit(0)
 }
 
+// ── Deva subcommands: pair / unpair / status for Deva's phone channel ──
+// Pairing talks to the desktop app, so it cannot exit synchronously like the
+// commands above; `devaCommand` makes run() at the bottom of this file stand down.
+const devaCommand = /^deva-(pair|unpair|status)$/.test(args[0] || '')
+if (devaCommand) {
+  const devaLive = require('../src/agents/devaLive')
+  const ask = (q) => new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
+    rl.question(q, (answer) => { rl.close(); resolve(answer.trim()) })
+  })
+  const PAIR_HINT = '在 Deva 的「手机」面板点上方「+」添加「Deva 手机版」（未开启时点「启用」），二维码上方选「局域网」，点「复制链接」（10 分钟内有效、只能用一次）'
+  ;(async () => {
+    if (args[0] === 'deva-status') {
+      const s = devaLive.status()
+      console.log('[codepocket] Deva 手机通道')
+      console.log(`  配对: ${s.paired ? `已配对（设备 ${s.device}）` : '未配对'}`)
+      const ch = s.channel
+      console.log(`  Deva 侧: ${ch ? `「Deva 手机版」${ch.enabled ? '已启用' : '已停用'}，本设备走${ch.via === 'relay' ? '中转' : '局域网'}，共 ${ch.devices} 台设备` : '未在 Deva 里添加「Deva 手机版」（需 Deva 0.1.16+）'}`)
+      if (!s.paired) console.log(`  下一步: ${PAIR_HINT}，然后运行 codepocket deva-pair <链接>`)
+      return
+    }
+    if (args[0] === 'deva-unpair') {
+      devaLive.unpair()
+      console.log('[codepocket] ✓ 已解除 Deva 配对（后台服务会在约 10 秒内断开）')
+      console.log('  如需彻底移除这台设备，请在 Deva 的「手机」面板里移除名为 CodePocket 的设备')
+      return
+    }
+    const link = args[1] || await ask('  粘贴 Deva 手机版的配对链接: ')
+    if (!link) throw new Error('没有提供配对链接')
+    const r = await devaLive.pair(link)
+    console.log('[codepocket] ✓ Deva 已配对')
+    console.log(`  设备 ${r.device}${r.deskId ? ` · 桌面 ${r.deskId}` : ''}`)
+    console.log('  后台服务会在约 10 秒内自动连接（未运行则下次启动时连接）')
+    console.log('  小程序的会话列表里即可看到 Deva 会话；配对信息保存在 ~/.codepocket/deva.json（仅本机可读）')
+  })().then(
+    () => process.exit(0),
+    (e) => {
+      console.error(`[codepocket] ✗ Deva 配对失败: ${e.message}`)
+      console.error(`  请确认 Deva 正在运行，并重新复制链接: ${PAIR_HINT}`)
+      process.exit(1)
+    }
+  )
+}
+
 // Determine mode
 const CONNECT_ONLY = ['connect', 'c'].includes(args[0])
 const filteredArgs = CONNECT_ONLY ? args.slice(1) : args
@@ -369,8 +408,11 @@ let hubUrl = process.env.CPKT_HUB_URL || process.env.HAPI_HUB_URL || 'http://127
 // Must match miniprogram/utils/config.local.js default — otherwise new users running
 // `codepocket --key XXX` (no --relay) silently fail to connect.
 const DEFAULT_RELAY_URL = 'wss://bkstory.cn/ws'
-let relayUrl = process.env.RELAY_WS_URL || process.env.RELAY_URL || DEFAULT_RELAY_URL
+// Empty when neither env nor --relay is given — resolved from the saved config
+// below, so a self-hosted relay survives a plain `codepocket` after pairing.
+let relayUrl = process.env.RELAY_WS_URL || process.env.RELAY_URL || ''
 let relayKey = process.env.RELAY_KEY || ''
+let keyFromArg = false  // --key given: a fresh pairing command from the mini-program
 let noHub = false
 
 const passThroughArgs = []
@@ -380,8 +422,8 @@ for (let i = 0; i < filteredArgs.length; i++) {
   else if (arg === '--hub' && filteredArgs[i + 1]) { hubUrl = filteredArgs[++i].replace(/\/+$/, '') }
   else if (arg.startsWith('--relay=')) relayUrl = arg.slice(8)
   else if (arg === '--relay' && filteredArgs[i + 1]) { relayUrl = filteredArgs[++i] }
-  else if (arg.startsWith('--key=')) relayKey = arg.slice(6)
-  else if (arg === '--key' && filteredArgs[i + 1]) { relayKey = filteredArgs[++i] }
+  else if (arg.startsWith('--key=')) { relayKey = arg.slice(6); keyFromArg = true }
+  else if (arg === '--key' && filteredArgs[i + 1]) { relayKey = filteredArgs[++i]; keyFromArg = true }
   else if (arg === '--no-hub') noHub = true
   else passThroughArgs.push(arg)
 }
@@ -389,11 +431,17 @@ for (let i = 0; i < filteredArgs.length; i++) {
 // Load/merge config
 const saved = loadConfig()
 if (relayKey) {
-  saveConfig({ ...saved, relayKey, relayUrl: relayUrl || saved.relayUrl || '' })
+  // `--key` comes from the mini-program's pairing command: without an explicit
+  // --relay it was issued for the hosted default, so start from there.
+  if (!relayUrl && keyFromArg) relayUrl = DEFAULT_RELAY_URL
+  // Otherwise the relay saved by the pairing wins over the hosted default, so
+  // a self-hosted relay survives a plain `codepocket`.
+  if (!relayUrl) relayUrl = saved.relayUrl || DEFAULT_RELAY_URL
+  saveConfig({ ...saved, relayKey, relayUrl })
 } else {
   relayKey = saved.relayKey || ''
+  if (!relayUrl) relayUrl = saved.relayUrl || DEFAULT_RELAY_URL
 }
-if (!relayUrl) relayUrl = saved.relayUrl || ''
 
 // ── 'start' subcommand — pure background daemon (no Claude Code) ──
 if (args[0] === 'start') {
@@ -678,8 +726,8 @@ function connectRelay() {
         break
       }
       case 'spawn-session': {
-        log(`[DEBUG:relay] >>> spawn-session received, directory=${msg.directory}, provider=${msg.provider || 'claude'}`)
-        handleSpawnSession(msg.requestId, msg.directory, msg.provider)
+        log(`[DEBUG:relay] >>> spawn-session received, directory=${msg.directory}, provider=${msg.provider || 'claude'}${msg.personaId ? `, persona=${msg.personaId}` : ''}`)
+        handleSpawnSession(msg.requestId, msg.directory, msg.provider, msg.personaId)
         break
       }
       case 'resume-session': {
@@ -782,6 +830,28 @@ async function forwardToHub(requestId, method, p, body) {
     }
     // Agent routes see the query too (history paging: limit / beforeSeq)
     const query = Object.fromEntries(new URLSearchParams(p.split('?')[1] || ''))
+    // Folders and files on this computer — served for every session alike
+    const files = await agents.handleFs(method, pathOnly, query)
+    if (files) {
+      sendToRelay({ type: 'rest-response', requestId, status: files.status, data: files.data })
+      return
+    }
+    // Uploads come in pieces for every agent, hub sessions included: the
+    // piece store sits in front of the routes, and a hub upload carries on
+    // below as one reassembled request
+    const upload = await agents.handleUpload(method, pathOnly, body)
+    if (upload && upload.forward) {
+      body = upload.forward
+    } else if (upload) {
+      sendToRelay({ type: 'rest-response', requestId, status: upload.status, data: upload.data })
+      return
+    }
+    // A file path written as ~/… is expanded here, where the home folder is
+    // known — the hub's and the stores' readers want an absolute path
+    if (typeof query.path === 'string' && /^~(?=$|[\\/])/.test(query.path)) {
+      query.path = os.homedir() + query.path.slice(1)
+      p = p.replace(/([?&]path=)[^&]*/, (_, lead) => lead + encodeURIComponent(query.path))
+    }
     const agentRes = await agents.handleRest(method, pathOnly, body, query)
     if (agentRes) {
       sendToRelay({ type: 'rest-response', requestId, status: agentRes.status, data: agentRes.data })
@@ -801,11 +871,22 @@ async function forwardToHub(requestId, method, p, body) {
         res = await doForwardToHub(requestId, method, p, body)
       } catch {}
     }
-    const data = await res.json().catch(() => ({}))
-    const outData = (method === 'GET' && res.ok && /^\/api\/sessions\/[^/]+\/messages$/.test(pathOnly) && !p.includes('full=1'))
+    let data = await res.json().catch(() => ({}))
+    let status = res.status
+    // The hub reads files only inside the session's working directory. A
+    // file kept elsewhere under home (Desktop, Downloads…) is served by the
+    // connector instead, under the 电脑文件 page's boundary — and when the
+    // connector refuses too, its reason is the precise one (missing, hidden,
+    // too large) where the hub only knows "outside the working directory".
+    if (method === 'GET' && !res.ok && /^\/api\/sessions\/[^/]+\/file$/.test(pathOnly) &&
+        /outside the working directory/i.test(String(data && data.error))) {
+      const local = await agents.handleFs('GET', '/api/fs/read', { path: new URLSearchParams(p.split('?')[1] || '').get('path') })
+      data = local.data; status = local.status
+    }
+    const outData = (method === 'GET' && status === 200 && /^\/api\/sessions\/[^/]+\/messages$/.test(pathOnly) && !p.includes('full=1'))
       ? slimMessagesResponse(data)
       : data
-    sendToRelay({ type: 'rest-response', requestId, status: res.status, data: outData })
+    sendToRelay({ type: 'rest-response', requestId, status, data: outData })
   } catch (err) {
     sendToRelay({ type: 'rest-response', requestId, status: 502, data: { error: err.message } })
   }
@@ -821,6 +902,19 @@ function slimClip(s) {
     : s
 }
 
+// The line where a command names the file it wrote is what the phone turns
+// into a file card under the reply (message-parser's commandReportedPath).
+// Commands tend to print it last, so it would be the first to go at the cut.
+const REPORTED_FILE_LINE = /(?:wrote to|created|saved|written to)[ \t]+[~/]\S[^\n]*/gi
+function slimResult(s) {
+  const clipped = slimClip(s)
+  if (typeof s !== 'string' || s.length <= SLIM_TRUNC) return clipped
+  let last = ''
+  for (const m of s.matchAll(REPORTED_FILE_LINE)) last = m[0]
+  if (!last || clipped.includes(last)) return clipped
+  return `${clipped}\n${last.slice(0, 400)}`
+}
+
 function slimBlocks(blocks) {
   if (!Array.isArray(blocks)) return blocks
   return blocks.map((b) => {
@@ -831,11 +925,11 @@ function slimBlocks(blocks) {
     if (b.type === 'tool_result') {
       let content = b.content
       if (typeof content === 'string') {
-        content = slimClip(content)
+        content = slimResult(content)
       } else if (Array.isArray(content)) {
         content = content.map((c) => {
           if (!c || typeof c !== 'object') return c
-          if (c.type === 'text') return { ...c, text: slimClip(c.text) }
+          if (c.type === 'text') return { ...c, text: slimResult(c.text) }
           // Claude Read() on screenshots embeds 500KB+ base64 images in tool_result;
           // mobile doesn't render them — strip so refreshes stay tiny & instant.
           if (c.type === 'image') return { type: 'text', text: '[图片]' }
@@ -903,7 +997,35 @@ async function handleAuthRequest(requestId, accessToken) {
   }
 }
 
-async function handleSpawnSession(requestId, directory, provider) {
+/**
+ * `p` with every symlink resolved as far as it exists: the nearest existing
+ * ancestor is real-pathed and the missing tail is appended unchanged.
+ */
+function resolveMaybe(p) {
+  const tail = []
+  let cur = p
+  for (;;) {
+    try { return path.join(fs.realpathSync.native(cur), ...tail) } catch {}
+    const parent = path.dirname(cur)
+    if (parent === cur) return p
+    tail.unshift(path.basename(cur))
+    cur = parent
+  }
+}
+
+/**
+ * True when `abs` is the home directory itself or lives underneath it. Path
+ * components are compared after resolving symlinks: a startsWith(home) check
+ * also accepts /Users/<name>-suffix, and a link inside $HOME could otherwise
+ * reach anywhere.
+ */
+function isWithinHome(abs) {
+  const rel = path.relative(resolveMaybe(os.homedir()), resolveMaybe(abs))
+  if (rel === '') return true
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)
+}
+
+async function handleSpawnSession(requestId, directory, provider, personaId) {
   log(`[DEBUG:spawn] === START spawn-session ===`)
   log(`[DEBUG:spawn] requestId=${requestId}, raw directory=${directory}, provider=${provider || 'claude'}`)
   log(`[DEBUG:spawn] hubBin=${hubBin}, hubUrl=${hubUrl}, jwt=${jwt ? 'set' : 'EMPTY'}`)
@@ -911,7 +1033,7 @@ async function handleSpawnSession(requestId, directory, provider) {
   // Agent selection: 'claude' (default, omit-safe for older miniprogram
   // versions) or a connector-side agent backend.
   const agentKey = (typeof provider === 'string' && provider) ? provider : 'claude'
-  if (!['claude', 'codex', 'zcode'].includes(agentKey)) {
+  if (!['claude', 'codex', 'zcode', 'deva'].includes(agentKey)) {
     sendSpawnResult(requestId, null, `${agentKey} 会话不能从手机创建（在对应客户端内新建）`)
     return
   }
@@ -925,8 +1047,7 @@ async function handleSpawnSession(requestId, directory, provider) {
   // Expand ~ and enforce the same home-only boundary for every agent
   directory = directory.replace(/^~/, os.homedir())
   const absDir = path.resolve(directory)
-  const home = os.homedir()
-  if (!absDir.startsWith(home)) {
+  if (!isWithinHome(absDir)) {
     log(`[DEBUG:spawn] FAIL: directory outside home: ${absDir}`)
     sendSpawnResult(requestId, null, 'Access denied: directory outside home')
     return
@@ -955,7 +1076,19 @@ async function handleSpawnSession(requestId, directory, provider) {
       const sessionId = await agents.spawn('zcode', absDir)
       sendSpawnResult(requestId, sessionId)
     } catch (e) {
-      sendSpawnResult(requestId, null, e.message || 'GLM 会话创建失败（需 ZCode 桌面端在线并开启远控）')
+      sendSpawnResult(requestId, null, e.message || 'ZCode 会话创建失败（需 ZCode 桌面端在线并开启远控）')
+    }
+    return
+  }
+
+  // Deva: created on the desktop via its phone channel. The persona's own
+  // folder applies — dir selection is advisory only.
+  if (agentKey === 'deva') {
+    try {
+      const sessionId = await agents.spawn('deva', absDir, { personaId })
+      sendSpawnResult(requestId, sessionId)
+    } catch (e) {
+      sendSpawnResult(requestId, null, e.message || 'Deva 会话创建失败（需 Deva 桌面端在线并完成配对）')
     }
     return
   }
@@ -967,6 +1100,24 @@ async function handleSpawnSession(requestId, directory, provider) {
   }
 
   log(`[DEBUG:spawn] Expanded directory: ${absDir}`)
+
+  // Refresh the JWT and snapshot this directory's sessions BEFORE spawning:
+  // the poll below only accepts ids that are new since here, so an older
+  // session in the same directory (even an active one) is never mistaken for
+  // the one this spawn creates.
+  const knownIds = new Set()
+  log(`[DEBUG:spawn] Refreshing JWT...`)
+  try {
+    const token = await findHubToken()
+    jwt = await authenticateHub(token)
+    log(`[DEBUG:spawn] JWT refreshed OK`)
+    const preRes = await fetch(`${hubUrl}/api/sessions`, { headers: { Authorization: `Bearer ${jwt}` } })
+    const preSessions = (await preRes.json()).sessions || []
+    for (const s of preSessions) if (s.metadata?.path === absDir && s.id) knownIds.add(s.id)
+    log(`[DEBUG:spawn] Known sessions in ${absDir}: ${knownIds.size}`)
+  } catch (err) {
+    log(`[DEBUG:spawn] JWT refresh failed: ${err.message}`)
+  }
 
   try {
     const spawnArgs = ['claude', '--codepocket-starting-mode', 'remote']
@@ -1000,16 +1151,6 @@ async function handleSpawnSession(requestId, directory, provider) {
       if (spawnStderr) log(`[DEBUG:spawn] Full stderr:\n${spawnStderr.slice(0, 2000)}`)
     })
 
-    // Refresh JWT before polling
-    log(`[DEBUG:spawn] Refreshing JWT...`)
-    try {
-      const token = await findHubToken()
-      jwt = await authenticateHub(token)
-      log(`[DEBUG:spawn] JWT refreshed OK`)
-    } catch (err) {
-      log(`[DEBUG:spawn] JWT refresh failed: ${err.message}`)
-    }
-
     // Wait for session to be created by polling /sessions
     const spawnTime = Date.now()
     let sessionId = null
@@ -1037,10 +1178,13 @@ async function handleSpawnSession(requestId, directory, provider) {
         const sessions = data.sessions || (Array.isArray(data) ? data : [])
         log(`[DEBUG:spawn] Poll #${i + 1}: ${sessions.length} sessions, status=${res.status}`)
 
-        // Match by path AND updated after spawn (avoid stale sessions)
+        // Match by path AND new since the pre-spawn snapshot (avoid stale
+        // sessions). Hub updatedAt is in ms; the slack covers a session created
+        // between spawn() and the spawnTime timestamp below.
         const match = sessions.find(s =>
           s.metadata?.path === absDir && s.id
-          && (!s.updatedAt || s.updatedAt * 1000 >= spawnTime - 5000)
+          && !knownIds.has(s.id)
+          && (!s.updatedAt || s.updatedAt >= spawnTime - 5000)
         )
         if (match) {
           sessionId = match.id
@@ -1070,9 +1214,10 @@ async function handleResumeSession(requestId, sessionId) {
   log(`[DEBUG:resume] === START resume-session ===`)
   log(`[DEBUG:resume] requestId=${requestId}, sessionId=${sessionId}`)
 
-  // Agent-namespaced sessions are persistent (codex rollout / zcode desktop) —
-  // "resume" is a no-op that returns the same id; the chat page opens directly.
-  if (typeof sessionId === 'string' && (sessionId.startsWith('codex:') || sessionId.startsWith('zcode:'))) {
+  // Agent-namespaced sessions are persistent (codex rollout / zcode desktop /
+  // deva desktop) — "resume" is a no-op that returns the same id; the chat page
+  // opens directly.
+  if (typeof sessionId === 'string' && ['codex:', 'zcode:', 'deva:'].some(p => sessionId.startsWith(p))) {
     sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId })
     return
   }
@@ -1133,7 +1278,9 @@ async function handleResumeSession(requestId, sessionId) {
     }
     log(`[DEBUG:resume] claudeSessionId: ${claudeSessionId || 'NONE'}`)
 
-    // Log sessions BEFORE spawn
+    // Snapshot + log sessions BEFORE spawn: the poll below only accepts ids
+    // that are new since here (see handleSpawnSession)
+    const knownIds = new Set()
     try {
       const beforeRes = await fetch(`${hubUrl}/api/sessions`, {
         headers: jwt ? { Authorization: `Bearer ${jwt}` } : {},
@@ -1141,6 +1288,7 @@ async function handleResumeSession(requestId, sessionId) {
       const beforeData = await beforeRes.json()
       const beforeSessions = beforeData.sessions || []
       const dirSessions = beforeSessions.filter(s => s.metadata?.path === directory)
+      for (const s of dirSessions) if (s.id) knownIds.add(s.id)
       log(`[DEBUG:resume] BEFORE spawn: ${dirSessions.length} sessions for ${directory}: ${dirSessions.map(s => `${s.id}(active=${s.active})`).join(', ')}`)
     } catch {}
 
@@ -1210,11 +1358,12 @@ async function handleResumeSession(requestId, sessionId) {
         }
         const pollData = await pollRes.json()
         const sessions = pollData.sessions || (Array.isArray(pollData) ? pollData : [])
-        // Find a NEW session (created after spawn) for the same directory
+        // Find a NEW session (not in the pre-spawn snapshot) for the same directory
         const match = sessions.find(s =>
           s.metadata?.path === directory && s.id
-          && (!s.updatedAt || s.updatedAt * 1000 >= spawnTime - 5000)
+          && !knownIds.has(s.id)
           && s.id !== sessionId
+          && (!s.updatedAt || s.updatedAt >= spawnTime - 5000)
         )
         if (match) {
           newSessionId = match.id
@@ -1242,11 +1391,10 @@ async function handleResumeSession(requestId, sessionId) {
 
 function handleListDir(requestId, dirPath) {
   try {
-    const home = os.homedir()
-    const resolved = (dirPath || '~').replace(/^~/, home)
+    const resolved = (dirPath || '~').replace(/^~/, os.homedir())
     const abs = path.resolve(resolved)
     // Only allow listing under home directory
-    if (!abs.startsWith(home)) {
+    if (!isWithinHome(abs)) {
       sendToRelay({ type: 'list-dir-result', requestId, error: 'Access denied: directory outside home' })
       return
     }
@@ -1279,7 +1427,10 @@ async function connectInBackground() {
 
   try {
     const mcpPort = await startMcpServer(sendToRelay)
-    injectMcpConfig(mcpPort)
+    // Not awaited: `claude mcp add` takes a moment and must not hold up the relay connection
+    syncMcpRegistration(mcpPort)
+      .then((lines) => lines.forEach((line) => log(`[DEBUG:bg] ${line}`)))
+      .catch((err) => log(`[DEBUG:bg] MCP registration failed: ${err.message}`))
     log(`[DEBUG:bg] MCP server started on port ${mcpPort}`)
   } catch (err) {
     log(`[DEBUG:bg] MCP server failed: ${err.message}`)
@@ -1328,6 +1479,7 @@ async function run() {
   // 2. Daemon mode: full hub + relay setup
   if (process.env.CODEPOCKET_DAEMON) {
     if (!noHub) await startHub(hubBin)
+    agents.startLive()
     connectInBackground()
     console.log('[codepocket] ✓ 后台服务已就绪，等待小程序...')
     return
@@ -1336,6 +1488,7 @@ async function run() {
   // 3. Connect-only mode (same as old daemon for manual use)
   if (CONNECT_ONLY) {
     if (!noHub) await startHub(hubBin)
+    agents.startLive()
     connectInBackground()
     console.log('[codepocket] ✓ 已连接，等待小程序...')
     return
@@ -1377,7 +1530,9 @@ async function run() {
   child.on('exit', (code) => process.exit(code || 0))
 }
 
-run().catch((err) => {
-  console.error('[codepocket] ✗ 启动失败:', err.message)
-  process.exit(1)
-})
+if (!devaCommand) {
+  run().catch((err) => {
+    console.error('[codepocket] ✗ 启动失败:', err.message)
+    process.exit(1)
+  })
+}

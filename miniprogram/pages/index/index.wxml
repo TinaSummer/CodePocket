@@ -1,4 +1,29 @@
 <view class="session-page">
+  <!-- Relay rate-limited this client: the terminal may well be running -->
+  <view wx:if="{{rateLimited}}" class="session-empty">
+    <view class="session-empty-icon">
+      <image src="/assets/icons/bolt.svg" mode="aspectFit" style="width:80rpx;height:80rpx;"/>
+    </view>
+    <text class="session-empty-title">操作过于频繁</text>
+    <text class="session-empty-hint">连接请求被暂时限流，请 5 分钟后再试，期间会自动重试</text>
+    <view class="session-empty-retry" bindtap="onRetryHub">重试</view>
+  </view>
+
+  <!-- Relay unreachable: nothing to pair with -->
+  <view wx:if="{{connectFailed && !hubOffline && !rateLimited}}" class="session-empty">
+    <view class="session-empty-icon">
+      <image src="/assets/icons/bolt.svg" mode="aspectFit" style="width:80rpx;height:80rpx;"/>
+    </view>
+    <text class="session-empty-title">无法连接服务</text>
+    <text class="session-empty-hint">请检查网络，或在「设置 → Relay 地址」确认地址是否正确</text>
+    <view class="session-empty-retry" bindtap="onRetryHub">重试</view>
+  </view>
+
+  <!-- Loading: no cached list to show yet (used to render nothing at all) -->
+  <view wx:if="{{loading && sessions.length === 0 && !hubOffline && !rateLimited && !connectFailed}}" class="session-empty">
+    <text class="session-empty-hint">加载中...</text>
+  </view>
+
   <!-- Hub offline: terminal not running -->
   <view wx:if="{{hubOffline}}" class="session-empty">
     <view class="session-empty-icon">
@@ -11,7 +36,7 @@
     <view class="session-empty-retry" bindtap="onRetryHub">重试</view>
   </view>
 
-  <view wx:if="{{sessions.length === 0 && !loading && !hubOffline}}" class="session-empty">
+  <view wx:if="{{sessions.length === 0 && !loading && !hubOffline && !rateLimited && !connectFailed}}" class="session-empty">
     <view class="session-empty-icon">
       <image src="/assets/icons/bolt.svg" mode="aspectFit" style="width:80rpx;height:80rpx;"/>
     </view>
@@ -30,14 +55,16 @@
   </view>
 
   <!-- Provider filter chips (multi-provider lists only) -->
-  <scroll-view wx:if="{{providerChips.length > 0 && !editing}}" class="filter-chips" scroll-x enable-flex>
-    <view
-      wx:for="{{providerChips}}" wx:key="key"
-      class="filter-chip {{providerFilter === item.key ? 'selected' : ''}}"
-      bindtap="onPickFilterChip"
-      data-key="{{item.key}}"
-    >
-      <text>{{item.label}}</text>
+  <scroll-view wx:if="{{providerChips.length > 0 && !editing}}" class="filter-chips" scroll-x show-scrollbar="{{false}}">
+    <view class="filter-chips-inner">
+      <view
+        wx:for="{{providerChips}}" wx:key="key"
+        class="filter-chip {{providerFilter === item.key ? 'selected' : ''}}"
+        bindtap="onPickFilterChip"
+        data-key="{{item.key}}"
+      >
+        <text>{{item.label}}</text>
+      </view>
     </view>
   </scroll-view>
 
@@ -90,6 +117,18 @@
           <text>{{item.label}}</text>
         </view>
       </view>
+      <!-- Role picker (agents whose sessions start as a role, e.g. Deva) -->
+      <view wx:if="{{newSessionPersonas.length > 0}}" class="ns-persona-row">
+        <text class="ns-persona-label">角色</text>
+        <view
+          wx:for="{{newSessionPersonas}}" wx:key="id"
+          class="ns-provider-pill {{newSessionPersona === item.id ? 'selected' : ''}}"
+          bindtap="onPickPersona"
+          data-id="{{item.id}}"
+        >
+          <text>{{item.name}}</text>
+        </view>
+      </view>
       <!-- Path input -->
       <view class="ns-path-row">
         <input
@@ -139,4 +178,14 @@
       </view>
     </view>
   </view>
+
+  <!-- Phone action confirmation (Claude's phone_* tools; dispatched here when this page is on top) -->
+  <phone-action-modal
+    visible="{{phoneModal.visible}}"
+    actionId="{{phoneModal.actionId}}"
+    tool="{{phoneModal.tool}}"
+    params="{{phoneModal.params}}"
+    bind:confirm="onPhoneActionConfirm"
+    bind:cancel="onPhoneActionCancel"
+  />
 </view>

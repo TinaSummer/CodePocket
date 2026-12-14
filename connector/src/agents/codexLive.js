@@ -20,7 +20,8 @@ const { findCodexBin } = require('./registry')
 
 const LIVE_CAPS = {
   send: true, stop: true, resume: true, approve: true, question: false,
-  attachments: false, permissionMode: false, queue: false, compact: false,
+  // Files are written to the inbox and named in the message (uploads.js)
+  attachments: true, permissionMode: false, queue: false, compact: false,
   share: true, spawn: false,
 }
 
@@ -72,17 +73,52 @@ function respond(st, requestId, result) {
   write(st, { id: requestId, result })
 }
 
+/**
+ * Forget everything tied to a session's app-server: in-flight requests,
+ * approvals, the activity poller. From here on its output and exit are ignored.
+ */
+function release(st) {
+  for (const cb of st.callbacks.values()) cb.reject(new Error('Codex app-server 已退出'))
+  st.callbacks.clear()
+  st.proc = null
+  st.active = false
+  st.pendingCount = 0
+  // Approvals die with the process that raised them — drop them, or the phone
+  // keeps showing cards that can never be submitted
+  if (st.threadId) dropPending('codex:' + st.threadId)
+  if (st.poller) { clearInterval(st.poller); st.poller = null }
+}
+
+/**
+ * Kill the session's app-server and forget everything tied to it. Only `proc`
+ * is touched, and only while it is still the session's process.
+ */
+function killProc(st, proc = st.proc) {
+  if (!proc || st.proc !== proc) return
+  release(st)
+  try { proc.kill() } catch {}
+}
+
+/** Forget every unanswered approval raised for a session. */
+function dropPending(sessionId) {
+  for (const [reqId, p] of pending) if (p.sessionId === sessionId) pending.delete(reqId)
+}
+
 function startServer(st) {
   return new Promise((resolve, reject) => {
     const bin = findCodexBin()
     if (!bin) return reject(new Error('未找到 codex CLI，请先安装: npm i -g @openai/codex'))
+    // npm installs codex as a .cmd shim on Windows; spawning one needs a shell
     const proc = spawn(bin, ['app-server'], {
       stdio: ['pipe', 'pipe', 'ignore'],
       env: { ...process.env },
+      shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin),
     })
     st.proc = proc
     let buf = ''
     proc.stdout.on('data', (chunk) => {
+      // Output of a process that was already replaced belongs to nobody
+      if (st.proc !== proc) return
       buf += chunk.toString('utf8')
       let nl
       while ((nl = buf.indexOf('\n')) >= 0) {
@@ -94,16 +130,18 @@ function startServer(st) {
         handleServerMessage(st, msg)
       }
     })
+    // A replaced process (its startup failed and it was killed) reports its
+    // exit later — that must not take its successor down
     proc.on('exit', () => {
-      for (const cb of st.callbacks.values()) cb.reject(new Error('Codex app-server 已退出'))
-      st.callbacks.clear()
-      st.proc = null
-      st.active = false
-      st.pendingCount = 0
-      if (st.poller) { clearInterval(st.poller); st.poller = null }
+      if (st.proc !== proc) return
+      release(st)
       notify()
     })
-    proc.on('error', (err) => reject(new Error(`无法启动 codex app-server: ${err.message}`)))
+    proc.on('error', (err) => {
+      // Spawn failures land here; left unhandled, this event kills the connector
+      if (st.proc === proc) { release(st); notify() }
+      reject(new Error(`无法启动 codex app-server: ${err.message}`))
+    })
 
     rpc(st, 'initialize', {
       // clientInfo.name becomes the session originator — matching the TUI's
@@ -116,7 +154,11 @@ function startServer(st) {
         write(st, { method: 'initialized', params: {} })
         resolve(info)
       })
-      .catch(reject)
+      .catch((e) => {
+        // Don't leave a half-initialized app-server behind
+        killProc(st, proc)
+        reject(e)
+      })
   })
 }
 
@@ -241,10 +283,19 @@ async function spawnSession(dir) {
     pendingCount: 0, poller: null,
   }
   await startServer(st)
-  const result = await rpc(st, 'thread/start', { cwd: dir })
-  // 0.171 shape: { thread: { id, ... }, sessionId, cwd, ... }
-  const threadId = result && result.thread && (result.thread.id || result.thread.threadId)
-  if (!threadId) throw new Error('Codex thread/start 未返回 threadId')
+  let threadId
+  try {
+    const result = await rpc(st, 'thread/start', { cwd: dir })
+    // 0.171 shape: { thread: { id, ... }, sessionId, cwd, ... }
+    threadId = result && result.thread && (result.thread.id || result.thread.threadId)
+  } catch (e) {
+    killProc(st)  // never registered in `live`, so nothing else would reap it
+    throw e
+  }
+  if (!threadId) {
+    killProc(st)
+    throw new Error('Codex thread/start 未返回 threadId')
+  }
   st.threadId = threadId
   live.set(threadId, st)
   return 'codex:' + threadId
@@ -253,13 +304,30 @@ async function spawnSession(dir) {
 async function ensureLive(sessionId) {
   const threadId = String(sessionId).slice('codex:'.length)
   let st = live.get(threadId)
+  // Cold resume under way: wait for it. st.proc is set as soon as the process
+  // is spawned, so without this a second caller would send turn/start to an
+  // app-server that has not finished initializing / resuming the thread.
+  if (st && st.starting) return st.starting
   if (st && st.proc) return st
   // Cold resume: CLI installed → spawn + thread/resume the same conversation
   st = state(threadId)
   st.threadId = threadId
-  await startServer(st)
-  await rpc(st, 'thread/resume', { threadId })
-  return st
+  const starting = st.starting = (async () => {
+    await startServer(st)
+    try {
+      await rpc(st, 'thread/resume', { threadId })
+    } catch (e) {
+      // Tear the process down so the next send retries the resume from scratch
+      killProc(st)
+      throw e
+    }
+    return st
+  })()
+  try {
+    return await starting
+  } finally {
+    if (st.starting === starting) st.starting = null
+  }
 }
 
 async function sendMessage(sessionId, text) {

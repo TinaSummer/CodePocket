@@ -4,8 +4,12 @@
     style="{{wallpaperCustomPath ? 'background-image:url(' + wallpaperCustomPath + ')' : ''}}">
   </view>
 
-  <!-- Fixed status bar (remote + queue) -->
-  <view wx:if="{{remoteControlled || queuedCount > 0}}" class="fixed-status-bar">
+  <!-- Fixed status bar (link / remote / queue) -->
+  <view wx:if="{{linkDown || remoteControlled || queuedCount > 0}}" class="fixed-status-bar">
+    <view wx:if="{{linkDown}}" class="status-line remote-line">
+      <view class="status-dot status-dot-warning"></view>
+      <text class="status-text">{{linkDown}}</text>
+    </view>
     <view wx:if="{{remoteControlled}}" class="status-line remote-line">
       <view class="status-dot status-dot-warning"></view>
       <text class="status-text">本地终端操作中</text>
@@ -17,7 +21,7 @@
   </view>
 
   <scroll-view
-    class="chat-messages {{remoteControlled || queuedCount > 0 ? 'has-status-bar' : ''}}"
+    class="chat-messages {{linkDown || remoteControlled || queuedCount > 0 ? 'has-status-bar' : ''}}"
     scroll-y
     scroll-into-view="{{scrollToId}}"
     scroll-top="{{anchorScrollTop}}"
@@ -88,8 +92,8 @@
           wx:if="{{!block._isProc || item.processOpen}}"
         >
 
-          <!-- ── Text block: markdown rendering ── -->
-          <view wx:if="{{block.type === 'text'}}" class="msg-text-block">
+          <!-- ── Text block: markdown rendering (intermediate texts stay visible in muted style) ── -->
+          <view wx:if="{{block.type === 'text'}}" class="msg-text-block {{block._isInterText ? 'msg-inter-text' : ''}}">
             <view wx:if="{{block.segments.length > 0}}" class="msg-content">
               <view wx:for="{{block.segments}}" wx:for-item="seg" wx:key="index">
                 <view wx:if="{{seg.type === 'code'}}" class="code-block">
@@ -164,6 +168,9 @@
                   <view class="tool-status-dot {{tool.state}}"></view>
                   <text class="tool-name">{{tool.name}}</text>
                   <text wx:if="{{tool.paramSummary}}" class="tool-param-summary {{tool.expanded ? 'expanded' : ''}}">{{tool.paramSummary}}</text>
+                  <view wx:if="{{tool.hasPreviewableFile}}" class="tool-preview-btn" catchtap="onPreviewFile" data-file-path="{{tool.previewFilePath}}">
+                    <text>预览</text>
+                  </view>
                   <text class="tool-chevron {{tool.expanded ? 'up' : 'down'}}"></text>
                 </view>
                 <view wx:if="{{tool.expanded}}" class="tool-group-item-body">
@@ -284,26 +291,54 @@
           </view>
 
         </view>
+
+        <!-- Files the agent produced — kept outside the collapsed process section -->
+        <view wx:if="{{item.files && item.files.length > 0}}" class="msg-files">
+          <view
+            wx:for="{{item.files}}" wx:for-item="f" wx:key="path"
+            class="msg-file msg-file-agent" hover-class="msg-file-agent-hover"
+            catchtap="onPreviewFile" data-msg-idx="{{index}}" data-file-path="{{f.path}}"
+          >
+            <text class="msg-file-ext">{{f.ext}}</text>
+            <view class="msg-file-meta">
+              <text class="msg-file-name">{{f.name}}</text>
+            </view>
+          </view>
+        </view>
       </view>
 
       <!-- ═══════════════════════════════════
            USER message
            ═══════════════════════════════════ -->
       <view wx:else class="msg-bubble-wrapper">
-        <!-- Image attachments -->
+        <!-- Attachments: images render as pictures, everything else as a file chip -->
         <view wx:if="{{item.attachments.length > 0}}" class="msg-attachments {{item.attachments.length > 1 ? 'multi' : ''}}">
-          <image
-            wx:for="{{item.attachments}}" wx:for-item="att" wx:for-index="attIdx" wx:key="attIdx"
-            src="{{att.previewUrl || att.path}}"
-            mode="widthFix"
-            class="msg-image"
-            bindtap="onPreviewImage"
-            data-url="{{att.previewUrl || att.path}}"
-            data-msg-id="{{item.id}}"
-          />
+          <block wx:for="{{item.attachments}}" wx:for-item="att" wx:for-index="attIdx" wx:key="attIdx">
+            <image
+              wx:if="{{att.isImage}}"
+              src="{{att.previewUrl || att.path}}"
+              mode="widthFix"
+              class="msg-image"
+              bindtap="onPreviewImage"
+              data-url="{{att.previewUrl || att.path}}"
+              data-msg-id="{{item.id}}"
+            />
+            <view wx:else class="msg-file">
+              <text class="msg-file-ext">{{att.ext}}</text>
+              <view class="msg-file-meta">
+                <text class="msg-file-name">{{att.filename}}</text>
+                <text wx:if="{{att.sizeText}}" class="msg-file-size">{{att.sizeText}}</text>
+              </view>
+            </view>
+          </block>
         </view>
         <view wx:if="{{item.text || !item.attachments || item.attachments.length === 0}}" class="msg-bubble">
           <text user-select="{{true}}">{{item.text}}</text>
+        </view>
+        <!-- Sent, waiting behind the answer that is running -->
+        <view wx:if="{{item.queued}}" class="msg-queued">
+          <view class="status-dot status-dot-muted"></view>
+          <text>排队中</text>
         </view>
       </view>
 
@@ -316,14 +351,11 @@
       >{{item.timeStr}}</view>
     </view>
 
-    <!-- ── Enhanced thinking indicator ── -->
-    <view wx:if="{{thinking}}" class="thinking">
-      <view class="thinking-indicator">
-        <view class="thinking-dots">
-          <view /><view /><view />
-        </view>
-        <text class="thinking-text">思考中</text>
-        <text class="thinking-timer">{{thinkingSeconds}}s</text>
+    <!-- ── Pending indicator (shown only before the first agent block arrives; replaced by 处理中 · N 步) ── -->
+    <view wx:if="{{thinking && !lastAgentId}}" class="msg agent">
+      <view class="proc-row live">
+        <view class="proc-row-icon live"></view>
+        <text class="proc-row-label">处理中...</text>
       </view>
     </view>
 
@@ -354,6 +386,23 @@
       </view>
     </scroll-view>
 
+    <!-- Upload progress while a file is on its way -->
+    <view wx:if="{{uploadNote}}" class="upload-note"><text>{{uploadNote}}</text></view>
+
+    <!-- Selected files (above input bar) -->
+    <scroll-view wx:if="{{selectedFiles.length > 0}}" scroll-x class="image-preview-bar file-preview-bar">
+      <view class="preview-list">
+        <view wx:for="{{selectedFiles}}" wx:key="path" class="file-chip" bindtap="onOpenSelectedFile" data-index="{{index}}">
+          <text class="file-chip-ext">{{item.ext}}</text>
+          <view class="file-chip-meta">
+            <text class="file-chip-name">{{item.name}}</text>
+            <text class="file-chip-size">{{item.sizeText}}</text>
+          </view>
+          <view class="preview-remove" catchtap="onRemoveFile" data-index="{{index}}">×</view>
+        </view>
+      </view>
+    </scroll-view>
+
     <view class="input-bar {{showActionMenu ? 'panel-open' : ''}}">
       <!-- YOLO toggle (hidden for agents without a permission-mode API) -->
       <view wx:if="{{caps.permissionMode}}" class="yolo-btn {{yoloMode ? 'active' : ''}}" bindtap="onToggleYolo">
@@ -379,7 +428,7 @@
       <view wx:if="{{(thinking || sending) && caps.stop}}" class="bar-btn abort-btn {{aborting ? 'loading' : ''}}" bindtap="onAbort">
         <view class="abort-icon"></view>
       </view>
-      <view wx:elif="{{inputText.length > 0 || selectedImages.length > 0}}" class="bar-btn send-btn {{sending ? 'disabled' : ''}}" bindtap="onSend">
+      <view wx:elif="{{inputText.length > 0 || selectedImages.length > 0 || selectedFiles.length > 0}}" class="bar-btn send-btn {{sending ? 'disabled' : ''}}" bindtap="onSend">
         <view class="send-arrow"></view>
       </view>
     </view>
@@ -392,6 +441,18 @@
             <view class="aicon-img"></view>
           </view>
           <text class="action-text">图片</text>
+        </view>
+        <view wx:if="{{caps.attachments}}" class="action-item" bindtap="onChooseFile">
+          <view class="action-icon-circle action-icon-file">
+            <view class="aicon-file"></view>
+          </view>
+          <text class="action-text">文件</text>
+        </view>
+        <view class="action-item" bindtap="onOpenComputerFiles">
+          <view class="action-icon-circle action-icon-computer">
+            <view class="aicon-folder"></view>
+          </view>
+          <text class="action-text">电脑文件</text>
         </view>
         <view class="action-item" bindtap="onShowShortcuts">
           <view class="action-icon-circle action-icon-shortcut">

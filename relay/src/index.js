@@ -23,7 +23,33 @@ const fs = require('fs')
 const path = require('path')
 
 const app = new Hono()
-const { upgradeWebSocket, injectWebSocket } = createNodeWebSocket({ app })
+const { upgradeWebSocket, injectWebSocket, wss } = createNodeWebSocket({ app })
+
+// @hono/node-ws (every published 1.x) calls onOpen with a bare Event that
+// carries no request, so the headers read there were always empty and every
+// socket landed in the same rate-limit bucket (ip "unknown") — ten bad pair
+// frames from anyone locked every user out for 5 minutes. The WebSocketServer
+// hands the upgrade request to its 'connection' listeners synchronously, for
+// the same `ws` object, before the library's awaited onOpen runs.
+const connectionInfo = new WeakMap()
+wss.on('connection', (ws, request) => {
+  connectionInfo.set(ws, {
+    headers: request.headers || {},
+    remoteAddress: (request.socket && request.socket.remoteAddress) || '',
+  })
+})
+
+// Client IP for the per-IP limits. Behind the nginx from deploy-relay.sh the
+// trustworthy value is X-Real-IP (nginx overwrites it with the address it
+// saw). X-Forwarded-For is only a fallback, and only its LAST hop — the one a
+// proxy appends; the first element is whatever the client sent.
+function clientIp(headers, remoteAddress) {
+  const h = headers || {}
+  const realIp = String(h['x-real-ip'] || '').split(',')[0].trim()
+  if (realIp) return realIp
+  const xffLast = String(h['x-forwarded-for'] || '').split(',').pop().trim()
+  return xffLast || remoteAddress || 'unknown'
+}
 
 // ── Global error guards: prevent process crash ──
 process.on('uncaughtException', (err) => {
@@ -184,6 +210,14 @@ function findHubByClient(ws) {
     return null
   }
   return hub
+}
+
+// A response is honored only from the hub the original request was routed to.
+// Without this, any connected socket (e.g. another user's phone) could forge
+// rest / spawn / list-dir results by guessing a requestId. `hub.ws` follows hub
+// reconnects, so a hub that re-registered mid-request still matches.
+function fromRequestHub(p, ws) {
+  return !!p && !!p.hubToken && hubs.get(p.hubToken)?.ws === ws
 }
 
 function cleanupHub(token) {
@@ -424,7 +458,8 @@ async function getOpenId(code) {
 }
 
 app.post('/register', async (c) => {
-  const ip = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || c.req.header('x-real-ip') || 'unknown'
+  const incoming = c.env && c.env.incoming
+  const ip = clientIp(c.req.header(), (incoming && incoming.socket && incoming.socket.remoteAddress) || '')
   const r = regAttempts.get(ip)
   if (r && Date.now() - r.lastAttempt <= REG_WINDOW && r.count >= MAX_REG) {
     return c.json({ error: 'Too many registrations, try again later' }, 429)
@@ -485,18 +520,19 @@ const ALLOWED_ORIGINS = [
 
 app.get('/ws', upgradeWebSocket(() => ({
   onOpen(event, ws) {
-    // Validate Origin header
+    // Origin is deliberately still read from `event.request`, which
+    // @hono/node-ws never provides: this allow-list has never been enforced.
+    // Wiring it to connectionInfo would turn it on for the first time, which
+    // needs a check of the Origin real WeChat clients actually send.
     const headers = event.request?.headers || {}
     const origin = headers.origin || ''
     if (origin && !ALLOWED_ORIGINS.includes(origin) && !origin.startsWith('https://servicewechat.com')) {
       ws.close(4003, 'Forbidden origin')
       return
     }
-    // Extract real client IP (behind nginx proxy) for per-IP rate limiting.
-    // Without this, all WS connections share ip='' and one client's failures ban everyone.
-    const ip = (headers['x-forwarded-for'] || '').split(',')[0].trim()
-      || headers['x-real-ip']
-      || 'unknown'
+    // Real client IP (behind the nginx proxy) for per-IP rate limiting.
+    const info = connectionInfo.get((ws && ws.raw) || ws) || {}
+    const ip = clientIp(info.headers, info.remoteAddress)
     connState.set(ws, { role: null, clientToken: '', hubToken: '', ip, keyId: '', e2ePubKey: '', lastSeenAt: Date.now() })
   },
 
@@ -682,13 +718,13 @@ app.get('/ws', upgradeWebSocket(() => ({
 
       case 'rest-response': {
         const p = pendingRestRequests.get(msg.requestId)
-        if (p) { pendingRestRequests.delete(msg.requestId); try { p.ws.send(JSON.stringify(msg)) } catch {} }
+        if (fromRequestHub(p, ws)) { pendingRestRequests.delete(msg.requestId); try { p.ws.send(JSON.stringify(msg)) } catch {} }
         break
       }
 
       case 'auth-response': {
         const p = pendingAuthRequests.get(msg.requestId)
-        if (p) { pendingAuthRequests.delete(msg.requestId); try { p.ws.send(JSON.stringify(msg)) } catch {} }
+        if (fromRequestHub(p, ws)) { pendingAuthRequests.delete(msg.requestId); try { p.ws.send(JSON.stringify(msg)) } catch {} }
         break
       }
 
@@ -696,24 +732,31 @@ app.get('/ws', upgradeWebSocket(() => ({
         const hub = getHub(ws); if (!hub) return
         const payload = JSON.stringify(msg)
         for (const c of hub.clients) try { c.send(payload) } catch {}
-        pendingPhoneActions.set(msg.actionId, { ws, expires: Date.now() + (msg.timeout || 60000) })
+        pendingPhoneActions.set(msg.actionId, { ws, hubToken: hub.sessionToken, expires: Date.now() + (msg.timeout || 60000) })
         break
       }
 
       case 'phone-action-response': {
+        // Sent by a paired phone — it must belong to the hub that raised the action
         const pending = pendingPhoneActions.get(msg.actionId)
-        if (pending) { pendingPhoneActions.delete(msg.actionId); try { pending.ws.send(JSON.stringify(msg)) } catch {} }
+        const hub = findHubByClient(ws)
+        if (pending && hub && hub.sessionToken === pending.hubToken) {
+          pendingPhoneActions.delete(msg.actionId)
+          try { hub.ws.send(JSON.stringify(msg)) } catch {}
+        }
         break
       }
 
       case 'spawn-session': {
         const hub = findHubByClient(ws)
         if (!hub) { ws.send(JSON.stringify({ type: 'spawn-session-result', requestId: msg.requestId, success: false, error: 'Hub offline' })); return }
-        pendingSpawnRequests.set(msg.requestId, { ws, expires: Date.now() + 60000 })
+        pendingSpawnRequests.set(msg.requestId, { ws, hubToken: hub.sessionToken, expires: Date.now() + 60000 })
         // provider travels inside the E2E `enc` envelope when encryption is on;
         // this plaintext passthrough covers the non-E2E fallback path.
         const provider = typeof msg.provider === 'string' ? msg.provider.slice(0, 32) : undefined
-        try { hub.ws.send(JSON.stringify({ type: 'spawn-session', requestId: msg.requestId, directory: msg.directory, ...(provider ? { provider } : {}), enc: msg.enc })) } catch {
+        // Role the new session starts as (Deva) — same plaintext passthrough
+        const personaId = typeof msg.personaId === 'string' ? msg.personaId.slice(0, 64) : undefined
+        try { hub.ws.send(JSON.stringify({ type: 'spawn-session', requestId: msg.requestId, directory: msg.directory, ...(provider ? { provider } : {}), ...(personaId ? { personaId } : {}), enc: msg.enc })) } catch {
           pendingSpawnRequests.delete(msg.requestId)
           ws.send(JSON.stringify({ type: 'spawn-session-result', requestId: msg.requestId, success: false, error: 'Hub offline' }))
         }
@@ -722,14 +765,14 @@ app.get('/ws', upgradeWebSocket(() => ({
 
       case 'spawn-session-result': {
         const pending = pendingSpawnRequests.get(msg.requestId)
-        if (pending) { pendingSpawnRequests.delete(msg.requestId); try { pending.ws.send(JSON.stringify(msg)) } catch {} }
+        if (fromRequestHub(pending, ws)) { pendingSpawnRequests.delete(msg.requestId); try { pending.ws.send(JSON.stringify(msg)) } catch {} }
         break
       }
 
       case 'resume-session': {
         const hub = findHubByClient(ws)
         if (!hub) { ws.send(JSON.stringify({ type: 'resume-session-result', requestId: msg.requestId, success: false, error: 'Hub offline' })); return }
-        pendingResumeRequests.set(msg.requestId, { ws, expires: Date.now() + 60000 })
+        pendingResumeRequests.set(msg.requestId, { ws, hubToken: hub.sessionToken, expires: Date.now() + 60000 })
         try { hub.ws.send(JSON.stringify({ type: 'resume-session', requestId: msg.requestId, sessionId: msg.sessionId, enc: msg.enc })) } catch {
           pendingResumeRequests.delete(msg.requestId)
           ws.send(JSON.stringify({ type: 'resume-session-result', requestId: msg.requestId, success: false, error: 'Hub offline' }))
@@ -739,14 +782,14 @@ app.get('/ws', upgradeWebSocket(() => ({
 
       case 'resume-session-result': {
         const pending = pendingResumeRequests.get(msg.requestId)
-        if (pending) { pendingResumeRequests.delete(msg.requestId); try { pending.ws.send(JSON.stringify(msg)) } catch {} }
+        if (fromRequestHub(pending, ws)) { pendingResumeRequests.delete(msg.requestId); try { pending.ws.send(JSON.stringify(msg)) } catch {} }
         break
       }
 
       case 'list-dir': {
         const hub = findHubByClient(ws)
         if (!hub) { ws.send(JSON.stringify({ type: 'list-dir-result', requestId: msg.requestId, error: 'Hub offline' })); return }
-        pendingListDirRequests.set(msg.requestId, { ws, expires: Date.now() + 15000 })
+        pendingListDirRequests.set(msg.requestId, { ws, hubToken: hub.sessionToken, expires: Date.now() + 15000 })
         try { hub.ws.send(JSON.stringify({ type: 'list-dir', requestId: msg.requestId, path: msg.path || '~', enc: msg.enc })) } catch {
           pendingListDirRequests.delete(msg.requestId)
           ws.send(JSON.stringify({ type: 'list-dir-result', requestId: msg.requestId, error: 'Hub offline' }))
@@ -756,14 +799,14 @@ app.get('/ws', upgradeWebSocket(() => ({
 
       case 'list-dir-result': {
         const pending = pendingListDirRequests.get(msg.requestId)
-        if (pending) { pendingListDirRequests.delete(msg.requestId); try { pending.ws.send(JSON.stringify(msg)) } catch {} }
+        if (fromRequestHub(pending, ws)) { pendingListDirRequests.delete(msg.requestId); try { pending.ws.send(JSON.stringify(msg)) } catch {} }
         break
       }
 
       case 'rest-request': {
         const hub = findHubByClient(ws)
         if (!hub) { ws.send(JSON.stringify({ type: 'rest-response', requestId: msg.requestId, status: 503, data: { error: 'Hub offline' } })); return }
-        pendingRestRequests.set(msg.requestId, { ws, expires: Date.now() + 60000 })
+        pendingRestRequests.set(msg.requestId, { ws, hubToken: hub.sessionToken, expires: Date.now() + 60000 })
         try { hub.ws.send(JSON.stringify({ type: 'rest-request', requestId: msg.requestId, method: msg.method, path: msg.path, body: msg.body, enc: msg.enc })) } catch {
           pendingRestRequests.delete(msg.requestId)
           ws.send(JSON.stringify({ type: 'rest-response', requestId: msg.requestId, status: 503, data: { error: 'Hub offline' } }))
@@ -774,7 +817,7 @@ app.get('/ws', upgradeWebSocket(() => ({
       case 'auth-request': {
         const hub = findHubByClient(ws)
         if (!hub) { ws.send(JSON.stringify({ type: 'auth-response', requestId: msg.requestId, ok: false })); return }
-        pendingAuthRequests.set(msg.requestId, { ws, expires: Date.now() + 30000 })
+        pendingAuthRequests.set(msg.requestId, { ws, hubToken: hub.sessionToken, expires: Date.now() + 30000 })
         try { hub.ws.send(JSON.stringify({ type: 'auth-request', requestId: msg.requestId, accessToken: msg.accessToken, enc: msg.enc })) } catch {
           ws.send(JSON.stringify({ type: 'auth-response', requestId: msg.requestId, ok: false }))
         }

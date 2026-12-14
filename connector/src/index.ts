@@ -87,7 +87,7 @@ function startSSE() {
 
       // JWT expired — refresh and retry once
       if (res.status === 401) {
-        try { jwt = await authenticateHub() } catch {}
+        try { jwt = await authenticateHub(hubToken) } catch {}
         res = await fetch(`${hubUrl}/api/events?token=${encodeURIComponent(jwt)}&all=true`, {
           signal: sseController!.signal,
           headers: { Accept: 'text/event-stream' },

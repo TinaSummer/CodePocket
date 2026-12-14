@@ -16,7 +16,8 @@ const PROVIDERS = {
   codex:  { key: 'codex',  label: 'Codex',  badgeClass: 'badge-codex' },
   // persistent: the session lives in a store, not a terminal process — idle
   // only means no turn is running, and "resume" just reopens the same session
-  zcode:  { key: 'zcode',  label: 'GLM',    badgeClass: 'badge-zcode', persistent: true },
+  zcode:  { key: 'zcode',  label: 'ZCode',  badgeClass: 'badge-zcode', persistent: true },
+  deva:   { key: 'deva',   label: 'Deva',   badgeClass: 'badge-deva', persistent: true },
   dsh:    { key: 'dsh',    label: 'DSH',    badgeClass: 'badge-dsh' },
 }
 
@@ -60,6 +61,7 @@ const KIND_LABELS = {
   file: '文件修改确认',
   permission: '权限请求',
   question: '问题确认',
+  plan: '计划审批',
 }
 function kindLabel(kind) {
   return KIND_LABELS[kind] || KIND_LABELS.permission
@@ -71,7 +73,7 @@ const FALLBACK_PROVIDERS = [
 
 /**
  * Normalize GET /api/providers response (older hubs 404 → callers use
- * FALLBACK_PROVIDERS). Output: [{key,label,spawn,cwdRequired,reason}],
+ * FALLBACK_PROVIDERS). Output: [{key,label,spawn,cwdRequired,reason,personas,defaultPersona}],
  * claude always present (first if missing from response).
  */
 function normalizeProviders(data) {
@@ -80,6 +82,12 @@ function normalizeProviders(data) {
   for (const item of raw) {
     const p = PROVIDERS[item && item.key]
     if (!p) continue
+    // Roles a new session may start as (absent or empty → no role picker)
+    const personas = Array.isArray(item.personas)
+      ? item.personas
+        .filter(r => r && typeof r.id === 'string' && r.id)
+        .map(r => ({ id: r.id, name: typeof r.name === 'string' && r.name ? r.name : r.id }))
+      : []
     out.push({
       key: p.key,
       label: p.label,
@@ -87,6 +95,10 @@ function normalizeProviders(data) {
       cwdRequired: item.cwdRequired !== false,
       available: item.available !== false,
       reason: typeof item.reason === 'string' ? item.reason : '',
+      personas,
+      defaultPersona: personas.some(r => r.id === item.defaultPersona)
+        ? item.defaultPersona
+        : (personas[0] ? personas[0].id : ''),
     })
   }
   if (!out.some(p => p.key === 'claude')) {

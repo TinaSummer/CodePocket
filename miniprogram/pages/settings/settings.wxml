@@ -263,4 +263,14 @@ module.exports.formatDate = formatDate
       </scroll-view>
     </view>
   </view>
+
+  <!-- Phone action confirmation (Claude's phone_* tools; dispatched here when this page is on top) -->
+  <phone-action-modal
+    visible="{{phoneModal.visible}}"
+    actionId="{{phoneModal.actionId}}"
+    tool="{{phoneModal.tool}}"
+    params="{{phoneModal.params}}"
+    bind:confirm="onPhoneActionConfirm"
+    bind:cancel="onPhoneActionCancel"
+  />
 </view>

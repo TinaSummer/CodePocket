@@ -17,13 +17,31 @@ let onEventCallback = null
 let onConnectedCallback = null
 let reconnectTimer = null
 let reconnectAttempts = 0
-let stopped = false        // true when we intentionally stop retrying (rate_limited / invalid_key)
+// Pairing is paused after a pair-error the relay tells us to back off from.
+// Stored as a deadline, not a flag: rate_limited lifts itself once the relay's
+// window has elapsed (it used to stop the client for the rest of the process,
+// because the still-open socket never sent another pair frame); invalid_key
+// never lifts on its own — setup has to re-register a key.
+let stoppedUntil = 0
+let rateLimited = false  // true from a rate_limited reply until the next pair reply
+let resumeTimer = null
 let socketOpening = false  // true between wx.connectSocket and onOpen/onClose/onError
 const MAX_RECONNECT = 20
+// relay/src/index.js forgets a failure 5 min after the LAST failure recorded
+// for our IP; the margin covers other clients behind the same NAT.
+const RATE_LIMIT_RETRY_MS = 5 * 60 * 1000 + 15 * 1000
+// Once the reconnect budget is spent on hub_offline, the (healthy) socket is
+// kept and pairing is retried on it at this cadence instead of waiting for a relaunch
+const REPAIR_INTERVAL = 20000
+// Pages re-pair through connect() / autoConnect(); a re-pair on an already-open
+// socket is never sent faster than this
+const PAIR_DEBOUNCE = 2000
 const pendingQueue = []
 let onPhoneActionCallback = null
 let pingInterval = null
 let probeTimer = null
+let repairTimer = null
+let lastPairAt = 0
 let lastPongAt = 0  // any inbound frame refreshes this — the watchdog tears down silent links
 const PING_INTERVAL = 15000
 const PONG_TIMEOUT = 35000  // fast dead-link detection (2 missed pings + grace)
@@ -45,13 +63,76 @@ function getRelayUrl() {
 }
 
 function getHttpUrl() {
-  return getRelayUrl().replace('/ws', '').replace('wss://', 'https://').replace('ws://', 'http://')
+  // Strip the scheme first, then only a TRAILING /ws. The old
+  // `.replace('/ws', '')` hit the first "/ws" anywhere in the string, so
+  // wss://ws.example.com/ws became wss:/.example.com/ws and every share
+  // request (upload + share-preview) went nowhere.
+  return getRelayUrl()
+    .replace(/^wss:\/\//, 'https://')
+    .replace(/^ws:\/\//, 'http://')
+    .replace(/\/ws\/?$/, '')
+}
+
+function isStopped() { return Date.now() < stoppedUntil }
+
+/**
+ * Rejection for a request made during a pair-error pause (rate limit, invalid
+ * key). `message` is what the request's own timeout would have reported —
+ * pages already read it as "link unusable right now" and name the rate limit
+ * themselves through isRateLimited().
+ */
+function pausedError(message) {
+  const err = new Error(message)
+  err.paused = true
+  return err
 }
 
 function clearTimers() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
   if (pingInterval) { clearInterval(pingInterval); pingInterval = null }
   if (probeTimer) { clearTimeout(probeTimer); probeTimer = null }
+  if (repairTimer) { clearTimeout(repairTimer); repairTimer = null }
+}
+
+// The rate-limit resume timer must survive onClose/onError (they call
+// clearTimers and then refuse to schedule a reconnect while stopped), so it is
+// cleared only where a fresh pair is already on its way.
+function clearResumeTimer() {
+  if (resumeTimer) { clearTimeout(resumeTimer); resumeTimer = null }
+}
+
+// After a rate_limited reply: wait out the relay's window, then pair again on
+// the same socket (or a new one if the link died meanwhile).
+function scheduleResume() {
+  clearResumeTimer()
+  resumeTimer = setTimeout(() => {
+    resumeTimer = null
+    // This fires exactly at the deadline, so don't test isStopped() here: at
+    // that instant it is already false, which used to make the resume a no-op.
+    if (isPaired) return  // the pause was lifted some other way
+    stoppedUntil = 0
+    rateLimited = false  // the pages show the rate-limit line until a pair reply comes
+    if (isConnected && socketTask) sendPairFrame(true)
+    else _connect(onEventCallback)
+  }, Math.max(0, stoppedUntil - Date.now()))
+}
+
+// Pair on the live socket with the stored tokens + key. `force` skips the
+// debounce (the socket just opened, or the slow repair timer fired) and is the
+// only form that goes out during a pair-error pause — no caller does that: the
+// resume timer and the user both lift the pause first (see connect()).
+function sendPairFrame(force) {
+  if (!socketTask || !isConnected) return
+  if (!force && isStopped()) return
+  const now = Date.now()
+  if (!force && now - lastPairAt < PAIR_DEBOUNCE) return
+  lastPairAt = now
+  const key = wx.getStorageSync('relay_key') || ''
+  const ct = wx.getStorageSync('client_token') || ''
+  const st = wx.getStorageSync('session_token') || ''
+  if (key || ct || st) {
+    socketTask.send({ data: JSON.stringify({ type: 'pair', token: '', key, clientToken: ct, sessionToken: st }) })
+  }
 }
 
 function flushPendingQueue() {
@@ -65,13 +146,25 @@ function flushPendingQueue() {
   }
 }
 
-function connect(onEvent, onConnected) {
+// Two kinds of connect, and the difference is a pair-error pause (rate limit,
+// invalid key):
+//   connect() / forceReconnect()   the user asked for it (setup page pairing,
+//                                  app launch) — these lift the pause
+//   _connect() / _reopenSocket()   the client's own doing (reconnect timer,
+//                                  resume timer, dead-link recovery) — these
+//                                  leave the pause alone: pairing again inside
+//                                  the relay's rate-limit window only bounces
+//                                  us back into it, with a later deadline
+function _connect(onEvent, onConnected) {
   if (onEvent) onEventCallback = onEvent
   if (onConnected) onConnectedCallback = onConnected
-  stopped = false  // user-initiated connect resets the stop flag
 
   // Already connected — just update callbacks
   if (isConnected && socketTask) {
+    // Connected but never paired (the hub stayed offline until the reconnect
+    // budget ran out): re-pair instead of returning silently, or the app stays
+    // stuck until it is relaunched.
+    if (!isPaired) sendPairFrame()
     if (onConnectedCallback) onConnectedCallback()
     return
   }
@@ -81,8 +174,14 @@ function connect(onEvent, onConnected) {
   _openSocket()
 }
 
-// Force-close any existing socket and re-establish from scratch.
-function forceReconnect(onEvent, onConnected) {
+function connect(onEvent, onConnected) {
+  stoppedUntil = 0
+  rateLimited = false
+  _connect(onEvent, onConnected)
+}
+
+// Forget the current socket and start a fresh handshake.
+function _reopenSocket() {
   clearTimers()
   if (socketTask) {
     try { socketTask.close({ fail() {} }) } catch {}
@@ -90,32 +189,45 @@ function forceReconnect(onEvent, onConnected) {
   }
   isConnected = false
   isPaired = false
-  stopped = false
   socketOpening = false
-  connect(onEvent, onConnected)
+  _openSocket()
+}
+
+// Force-close any existing socket and re-establish from scratch (the relay
+// address changed).
+function forceReconnect(onEvent, onConnected) {
+  if (onEvent) onEventCallback = onEvent
+  if (onConnected) onConnectedCallback = onConnected
+  stoppedUntil = 0
+  rateLimited = false
+  _reopenSocket()  // the new socket pairs in onOpen
 }
 
 // Called on page onShow(): detect half-dead TCP sockets left over from
 // backgrounding WeChat in 3s instead of waiting for a 35s heartbeat timeout.
 function ensureAlive(onEvent) {
   if (onEvent) onEventCallback = onEvent
-  if (stopped) return
+  if (isStopped()) return
   if (!isConnected || !socketTask) {
     if (!socketOpening) autoConnect(onEventCallback)
     return
   }
+  // Unpaired because the relay rate-limited us, and the window has elapsed
+  // since (timers are frozen while the app is in the background): pair again
+  // now instead of idling until the resume timer gets its turn.
+  if (rateLimited && !isPaired) sendPairFrame()
   if (Date.now() - lastPongAt < 5000) return
   if (probeTimer) return
   const sentAt = Date.now()
   try { socketTask.send({ data: JSON.stringify({ type: 'ping' }) }) } catch {
-    forceReconnect()
+    _reopenSocket()
     return
   }
   probeTimer = setTimeout(() => {
     probeTimer = null
     if (lastPongAt < sentAt) {
       console.warn('[relay] 前台探活 3s 无响应，立即重连')
-      forceReconnect()
+      _reopenSocket()
     }
   }, 3000)
 }
@@ -134,6 +246,11 @@ function _openSocket() {
   }
 
   clearTimers()
+  // A new socket pairs in onOpen — except under a pair-error pause (opened by
+  // the client's own liveness recovery): there the resume timer is what pairs
+  // once the pause lifts, so it has to survive
+  if (!isStopped()) clearResumeTimer()
+  lastPairAt = 0  // fresh socket: its first pair frame must not be debounced away
 
   socketTask = wx.connectSocket({ url })
   socketOpening = true
@@ -148,19 +265,17 @@ function _openSocket() {
       clearTimeout(reconnectTimer)
       reconnectTimer = null
     }
-    // Immediately pair with stored tokens + key (no async E2E keygen delay)
-    const key = wx.getStorageSync('relay_key') || ''
-    const ct = wx.getStorageSync('client_token') || ''
-    const st = wx.getStorageSync('session_token') || ''
-    if (key || ct || st) {
-      socketTask.send({ data: JSON.stringify({ type: 'pair', token: '', key, clientToken: ct, sessionToken: st }) })
-    }
-    // Flush any queued pair frames immediately; business requests wait for `paired`
-    // so they never race ahead of pairing and hit Relay's 503 Hub offline.
-    for (let i = pendingQueue.length - 1; i >= 0; i--) {
-      if (pendingQueue[i]?.msg?.type === 'pair') {
-        const [{ msg }] = pendingQueue.splice(i, 1)
-        try { socketTask.send({ data: JSON.stringify(msg) }) } catch {}
+    // Immediately pair with stored tokens + key (no async E2E keygen delay).
+    // Under a pair-error pause nothing goes out — see _connect().
+    if (!isStopped()) {
+      sendPairFrame(true)
+      // Flush any queued pair frames immediately; business requests wait for `paired`
+      // so they never race ahead of pairing and hit Relay's 503 Hub offline.
+      for (let i = pendingQueue.length - 1; i >= 0; i--) {
+        if (pendingQueue[i]?.msg?.type === 'pair') {
+          const [{ msg }] = pendingQueue.splice(i, 1)
+          try { socketTask.send({ data: JSON.stringify(msg) }) } catch {}
+        }
       }
     }
     // Start heartbeat to keep connection alive
@@ -198,20 +313,34 @@ function _openSocket() {
         wx.setStorageSync('client_token', msg.clientToken || '')
         wx.setStorageSync('session_token', msg.sessionToken || '')
         reconnectAttempts = 0  // Reset only on successful pair
+        rateLimited = false
+        stoppedUntil = 0
+        clearResumeTimer()
         flushPendingQueue()
       }
       if (msg.type === 'pair-error') {
         isPaired = false
         const code = msg.code || 'unknown'
         const shouldStop = (code === 'rate_limited' || code === 'invalid_key')
+        // Only a rate_limited reply means "rate limited": whatever came before
+        // (e.g. the pause ending in hub_offline) is replaced, or the pages keep
+        // showing the rate-limit state on top of the real one.
+        rateLimited = code === 'rate_limited'
         if (shouldStop) {
-          stopped = true
+          stoppedUntil = code === 'invalid_key' ? Infinity : Date.now() + RATE_LIMIT_RETRY_MS
           if (code === 'invalid_key') {
             wx.removeStorageSync('client_token')
             wx.removeStorageSync('session_token')
             wx.removeStorageSync('relay_key')  // force re-register on next setup
+            clearTimers()
+            clearResumeTimer()  // a rate-limit resume must not lift this stop
+          } else {
+            // Keep the heartbeat so a link that dies during the pause is
+            // detected, but send no pair frames: one that is answered with
+            // rate_limited again would only push the deadline further out.
+            if (repairTimer) { clearTimeout(repairTimer); repairTimer = null }
+            scheduleResume()
           }
-          clearTimers()
         } else {
           wx.removeStorageSync('client_token')
           wx.removeStorageSync('session_token')
@@ -220,6 +349,14 @@ function _openSocket() {
             try { socketTask.close({ fail() {} }) } catch {}
             socketTask = null
             scheduleReconnect()
+          } else if (!repairTimer) {
+            // Reconnect budget spent: keep this (healthy) socket and retry
+            // pairing on it slowly — otherwise the app stays "connected but
+            // unpaired" until it is relaunched.
+            repairTimer = setTimeout(() => {
+              repairTimer = null
+              sendPairFrame(true)
+            }, REPAIR_INTERVAL)
           }
         }
         if (onEventCallback) onEventCallback(msg)
@@ -254,14 +391,19 @@ function _openSocket() {
 }
 
 function scheduleReconnect() {
-  if (stopped) return
-  if (reconnectAttempts >= MAX_RECONNECT) return
+  if (isStopped()) return
   if (reconnectTimer) return
+  // Never gives up: a connection-level failure keeps retrying at the capped
+  // delay. The budget only decides when PAIRING retries stop re-opening the
+  // socket and move to the 20s repair timer — it used to be spent for good,
+  // so a socket that died afterwards (screen lock, network switch) was never
+  // reopened until a page happened to call connect().
   const delay = RECONNECT_DELAYS[Math.min(reconnectAttempts, RECONNECT_DELAYS.length - 1)]
-  reconnectAttempts++
+  if (reconnectAttempts < MAX_RECONNECT) reconnectAttempts++
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null
-    connect(onEventCallback)
+    // (never scheduled during a pair-error pause — see the guard above)
+    _connect(onEventCallback)
   }, delay)
 }
 
@@ -273,9 +415,19 @@ function send(data) {
   }
   // Queue until paired (or connected for pair frames); stale requests >30s are dropped at flush.
   pendingQueue.push({ msg: data, at: Date.now() })
-  if (!isConnected && !socketOpening && !stopped) {
+  if (!isConnected && !socketOpening && !isStopped()) {
     autoConnect(onEventCallback)
   }
+  return true
+}
+
+// Page "重试": pair again right now. Returns false — and keeps the pause —
+// while a pair-error stop is still in effect (rate limit window, invalid key).
+function retryPair() {
+  if (isStopped()) return false
+  rateLimited = false
+  if (isConnected && socketTask) sendPairFrame(true)
+  else _connect(onEventCallback)
   return true
 }
 
@@ -296,6 +448,9 @@ const pendingRequests = new Map()
 const inflightRest = new Map()
 
 function restRequest(method, path, body, timeoutMs = 20000) {
+  // Nothing is paired while a pair-error pause lasts: the frame would only sit
+  // in the queue until it times out, so report that now
+  if (isStopped()) return Promise.reject(pausedError('Request timeout'))
   // Only coalesce read-only GETs — POSTs may have side effects
   const canCoalesce = (method === 'GET')
   const key = canCoalesce ? `${method} ${path}` : null
@@ -398,27 +553,72 @@ function getMessages(sessionId, params = {}) {
   return restRequest('GET', `/api/sessions/${sessionId}/messages?${qs}`)
 }
 
-async function sendMessage(sessionId, text, attachments) {
-  const localId = `wx_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+async function sendMessage(sessionId, text, attachments, localId) {
+  // Callers pass their own localId so the optimistic bubble can be matched
+  // against the hub's echo (the hub returns localId on the stored message)
+  localId = localId || `wx_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
   try {
     return await restRequest('POST', `/api/sessions/${sessionId}/messages`, { text, localId, attachments })
   } catch (err) {
+    // A pair-error pause is deliberate: nothing to heal, nothing to retry
+    if (err.paused) throw err
     // Transient reconnect window (503 Hub offline or timeout on stale socket):
     // force-heal once and retry with the same localId (Hub deduplicates by localId).
     const retryable = err && (err.status === 503 || err.message === 'Request timeout')
     if (!retryable) throw err
-    if (err.message === 'Request timeout') forceReconnect()
+    // (_reopenSocket never lifts a pair-error pause; the guard keeps a paused
+    // link from being rebuilt for nothing)
+    if (err.message === 'Request timeout' && !isStopped()) _reopenSocket()
     await new Promise(r => setTimeout(r, 1200))
     return restRequest('POST', `/api/sessions/${sessionId}/messages`, { text, localId, attachments })
   }
 }
 
-async function uploadFile(sessionId, filename, content, mimeType) {
-  return restRequest('POST', `/api/sessions/${sessionId}/upload`, { filename, content, mimeType }, 60000)
+// One rest-request is one frame on the socket, so a big file goes in pieces:
+// a multi-megabyte frame would hold up every ping and message behind it
+const UPLOAD_PIECE_CHARS = 512 * 1024
+
+/**
+ * Upload one file (base64). `onProgress(done, total)` reports pieces as the
+ * computer acknowledges them; resolves the server's answer for the last piece.
+ */
+async function uploadFile(sessionId, filename, content, mimeType, onProgress) {
+  const path = `/api/sessions/${sessionId}/upload`
+  const pieces = Math.ceil(content.length / UPLOAD_PIECE_CHARS)
+  if (pieces <= 1) {
+    const res = await restRequest('POST', path, { filename, content, mimeType }, 60000)
+    if (onProgress) onProgress(1, 1)
+    return res
+  }
+  const uploadId = `up_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+  let res = null
+  for (let part = 0; part < pieces; part++) {
+    res = await restRequest('POST', path, {
+      filename, mimeType, uploadId, part, parts: pieces,
+      content: content.substr(part * UPLOAD_PIECE_CHARS, UPLOAD_PIECE_CHARS),
+    }, 60000)
+    if (onProgress) onProgress(part + 1, pieces)
+  }
+  return res
 }
 
 async function readFile(sessionId, filePath) {
   return restRequest('GET', `/api/sessions/${sessionId}/file?path=${encodeURIComponent(filePath)}`)
+}
+
+// One folder / one file on the computer, whichever agent the session belongs
+// to — the 电脑文件 page. Both stay inside the home folder and skip hidden files.
+async function listComputerDir(dirPath) {
+  return restRequest('GET', `/api/fs/list?path=${encodeURIComponent(dirPath || '~')}`)
+}
+
+async function readComputerFile(filePath) {
+  return restRequest('GET', `/api/fs/read?path=${encodeURIComponent(filePath)}`, undefined, 60000)
+}
+
+// Which of these computer paths are files → { files: { path: true | false } }
+async function computerFilesExist(filePaths) {
+  return restRequest('GET', `/api/fs/exists?paths=${encodeURIComponent(JSON.stringify(filePaths || []))}`)
 }
 
 async function getSessionDetail(sessionId) {
@@ -450,6 +650,7 @@ async function deleteSession(sessionId) {
 }
 
 function resumeSession(sessionId) {
+  if (isStopped()) return Promise.reject(pausedError('timeout'))
   return new Promise((resolve, reject) => {
     const requestId = 'resume_' + Date.now()
     const timeout = setTimeout(() => {
@@ -463,6 +664,9 @@ function resumeSession(sessionId) {
 
 function close() {
   clearTimers()
+  clearResumeTimer()
+  stoppedUntil = Infinity  // intentional close: scheduleReconnect no longer stops on its own
+  rateLimited = false
   reconnectAttempts = MAX_RECONNECT
   if (socketTask) {
     socketTask.close({ fail() {} })
@@ -478,9 +682,8 @@ function registerKey() {
   return new Promise((resolve, reject) => {
     wx.login({
       success: (loginRes) => {
-        const url = getRelayUrl().replace('wss://', 'https://').replace('ws://', 'http://').replace(/\/ws$/, '')
         wx.request({
-          url: `${url}/register`,
+          url: `${getHttpUrl()}/register`,
           method: 'POST',
           data: { code: loginRes.code },
           success: (res) => {
@@ -501,20 +704,27 @@ function registerKey() {
 
 // Auto-connect with stored tokens (no QR scan needed)
 function autoConnect(onEvent, onConnected) {
-  // Already connected — just update callback
-  if (isConnected && socketTask) {
-    if (onEvent) onEventCallback = onEvent
-    return true
-  }
+  if (onEvent) onEventCallback = onEvent
 
-  // Check stored tokens or key
   const ct = wx.getStorageSync('client_token') || ''
   const st = wx.getStorageSync('session_token') || ''
   const key = wx.getStorageSync('relay_key') || ''
+  // Nothing to pair with: never set up, or relay.js wiped the key after
+  // invalid_key. Answer "cannot connect" even when a socket is still up (that
+  // branch keeps it) — no pair frame can succeed on it, so only setup helps.
   if (!ct && !st && !key) return false
 
-  // connect() handles pairing in onOpen — no separate pair message needed
-  connect(onEvent, onConnected)
+  // Already connected — callbacks updated above, nothing to open
+  if (isConnected && socketTask) return true
+
+  // A rate-limit pause may be in effect: pages calling this on load/onShow
+  // must not lift it via connect() — re-pairing early while still
+  // rate-limited only pushed the deadline out again. The resume timer brings
+  // the link back.
+  if (isStopped()) return true
+
+  // Pairs in onOpen — no separate pair message needed
+  _connect(onEvent, onConnected)
   return true
 }
 
@@ -534,6 +744,9 @@ module.exports = {
   sendMessage,
   uploadFile,
   readFile,
+  listComputerDir,
+  readComputerFile,
+  computerFilesExist,
   getSessionDetail,
   approvePermission,
   denyPermission,
@@ -547,11 +760,15 @@ module.exports = {
   handleRelayMessage,
   isConnected: () => isConnected,
   isReady: () => isConnected && isPaired,
+  isRateLimited: () => rateLimited,
+  retryPair,
   getHttpUrl,
 
   // Upload share data to COS via relay server
   async uploadShare(data) {
-    const httpUrl = RELAY_URL.replace('/ws', '').replace('wss://', 'https://').replace('ws://', 'http://')
+    // Same base as registerKey() and share-preview: honors a user-configured
+    // relay, so self-hosted users don't post conversations to the default one
+    const httpUrl = getHttpUrl()
     const key = wx.getStorageSync('relay_key') || ''
     return new Promise((resolve, reject) => {
       wx.request({
@@ -574,8 +791,10 @@ module.exports = {
   },
 
   // Spawn a new agent session in a directory (provider: claude/codex/...,
-  // omitted → claude for backward compatibility with older connectors)
-  spawnSession(directory, provider) {
+  // omitted → claude for backward compatibility with older connectors).
+  // personaId: the role the session starts as, for agents that have roles.
+  spawnSession(directory, provider, personaId) {
+    if (isStopped()) return Promise.reject(pausedError('timeout'))  // see restRequest
     return new Promise((resolve, reject) => {
       const requestId = 'spawn_' + Date.now()
       const timeout = setTimeout(() => {
@@ -583,12 +802,13 @@ module.exports = {
         reject(new Error('timeout'))
       }, 45000)
       pendingRequests.set(requestId, { resolve, reject, timeout })
-      send({ type: 'spawn-session', requestId, directory, ...(provider ? { provider } : {}) })
+      send({ type: 'spawn-session', requestId, directory, ...(provider ? { provider } : {}), ...(personaId ? { personaId } : {}) })
     })
   },
 
   // List directories at a given path
   listDir(dirPath) {
+    if (isStopped()) return Promise.reject(pausedError('timeout'))  // see restRequest
     return new Promise((resolve, reject) => {
       const requestId = 'ls_' + Date.now()
       const timeout = setTimeout(() => {

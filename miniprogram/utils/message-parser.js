@@ -141,22 +141,143 @@ function buildParamSummary(name, input) {
   }
 }
 
+// Tools that name the file they wrote in an input field — Claude Code's and Deva's
+const WRITES_FILE_PATH = ['Write', 'Edit', 'MultiEdit']
+const WRITES_PATH = ['write_file', 'edit_file']
+// Tools that report what they did in their output; the path is fished out there
+const REPORTS_IN_OUTPUT = ['Bash', 'run_command', 'exec']
+// Tools that open a file to look at it — a picture there is one the phone can show too
+const READS_A_FILE = ['Read', 'read_file']
+const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp|bmp|svg|heic|heif)$/i
+
 function extractPreviewFilePath(toolName, input, resultDisplay) {
-  if (toolName === 'Write' || toolName === 'Edit' || toolName === 'MultiEdit') {
+  if (WRITES_FILE_PATH.indexOf(toolName) >= 0) {
     return (input && input.file_path) || ''
   }
-  if (toolName === 'Bash') {
-    const match = (resultDisplay || '').match(/(?:wrote to|created|saved|written to)\s+(\/[^\s]+\.\w+)/i)
-    if (match) return match[1]
+  if (WRITES_PATH.indexOf(toolName) >= 0) {
+    return (input && input.path) || ''
+  }
+  if (READS_A_FILE.indexOf(toolName) >= 0) {
+    // Only a picture: every chat is full of Read cards for code
+    const file = (input && (input.file_path || input.path)) || ''
+    return IMAGE_FILE.test(String(file)) ? file : ''
+  }
+  if (toolName === 'present_files') {
+    // Deva handing files to the user: the card opens the first one
+    const paths = (input && Array.isArray(input.paths)) ? input.paths : []
+    const first = paths.find(p => typeof p === 'string' && p)
+    return first || ''
+  }
+  if (REPORTS_IN_OUTPUT.indexOf(toolName) >= 0) {
+    const reported = commandReportedPath(resultDisplay)
+    if (reported) return reported
     const extPattern = /\.(?:txt|md|html|css|js|ts|py|go|rs|json|yaml|yml|xml|svg|png|jpg|jpeg|gif|pdf|doc|xls|ppt|sh|sql)$/i
-    const pathMatch = (resultDisplay || '').match(/(\/[^\s]+\.\w{1,10})/g)
+    // the path has to stand on its own: "out/report.md" must not yield
+    // "/report.md", and a URL ("…/file?path=%2Fx.png") is not a path
+    const pathMatch = (resultDisplay || '').match(/(?:^|[\s"'(])((?:\/|~\/)[^\s"'()?%&=]+\.\w{1,10})/g)
     if (pathMatch) {
-      const found = pathMatch.find(p => extPattern.test(p))
-      if (found) return found
+      const found = pathMatch.map(p => p.trim()).find(p => extPattern.test(p))
+      if (found) return found.replace(/^[\s"'(]+/, '')
     }
     return ''
   }
   return ''
+}
+
+// ── Attachments ──
+
+const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'heic', 'heif']
+
+function extOf(name) {
+  const m = /\.([A-Za-z0-9]{1,8})$/.exec(String(name || ''))
+  return m ? m[1].toLowerCase() : ''
+}
+
+/** 2048 → "2 KB", 1536 → "1.5 MB"; empty for an unknown size. */
+function formatSize(bytes) {
+  if (typeof bytes !== 'number' || !(bytes > 0)) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+/**
+ * An attachment as the page renders it: an image stays an image, anything
+ * else becomes a file chip (name, extension, size). `isImage` is decided
+ * here because wxml cannot.
+ *
+ * `remote-image` is a picture that only exists on the computer (ZCode and
+ * Deva history): a chip until utils/remote-images has fetched it, and an
+ * image from then on (image-cache turns it over when it finds a local copy).
+ */
+function normalizeAttachments(list) {
+  const out = []
+  for (const att of Array.isArray(list) ? list : []) {
+    if (!isObject(att)) continue
+    const filename = att.filename || att.name || ''
+    const mime = String(att.mimeType || att.mime || '').toLowerCase()
+    const remoteImage = att.type === 'remote-image'
+    // An explicit kind wins: a picture sent through the file picker is a file
+    const isImage = remoteImage ? false
+      : att.type ? att.type === 'image'
+      : mime.startsWith('image/') || (!mime && IMAGE_EXTS.includes(extOf(filename)))
+    const ext = extOf(filename)
+    out.push({
+      ...att,
+      filename,
+      isImage,
+      remoteImage,
+      ext: ext ? ext.toUpperCase() : 'FILE',
+      sizeText: formatSize(att.size),
+    })
+  }
+  return out
+}
+
+/**
+ * The file a command says it wrote — "saved /x/y.png", "created /x/report.md".
+ * The rest of the line is the path, so a name may contain spaces; when more
+ * follows on the line ("created /a/b.py and 2 more"), only the first word counts.
+ */
+function commandReportedPath(resultDisplay) {
+  const text = String(resultDisplay || '')
+  const pattern = /(?:wrote to|created|saved|written to)[ \t]+(\S[^\n]*)/gi
+  let match
+  while ((match = pattern.exec(text))) {
+    const rest = match[1].trim().replace(/[.,;:)+]+$/, '').trim()
+    // only an absolute path (or one from ~) — a relative one cannot be opened
+    if (!/^[~/]/.test(rest)) continue
+    if (/^[~/]\S.*\.[A-Za-z0-9]{1,8}$/.test(rest)) return rest
+    const first = /^([~/]\S+?\.[A-Za-z0-9]{1,8})(?:\s|$)/.exec(rest)
+    if (first) return first[1]
+  }
+  return ''
+}
+
+/**
+ * Mark, on a tool card that has its result, the file it may have produced —
+ * what puts 预览 on the card and, for a picture or document, a file card
+ * under the reply. Both shapes of stored result go through here (a result
+ * inside the agent message, and Claude Code's standalone result message).
+ */
+function noteProducedFile(toolBlock) {
+  if (toolBlock.isError) return
+  const filePath = extractPreviewFilePath(toolBlock.name, toolBlock.input, toolBlock.resultDisplay)
+  if (!filePath) return
+  toolBlock.hasPreviewableFile = true
+  toolBlock.previewFilePath = filePath
+  // Where the name comes from decides whether the chat page cards it:
+  //   handled — the tool read or wrote this very file (Write, Edit, Deva's
+  //             write_file, a Read of a picture)
+  //   command — the command said it wrote it ("saved /x/y.png"), or Deva's
+  //             present_files hands it over
+  //   mention — a path that merely appears in the output: a log line, a file
+  //             that is gone. 预览 only, never a card.
+  const name = toolBlock.name
+  toolBlock.previewSource =
+    WRITES_FILE_PATH.indexOf(name) >= 0 || WRITES_PATH.indexOf(name) >= 0 || READS_A_FILE.indexOf(name) >= 0 ? 'handled'
+      : (name === 'present_files' || commandReportedPath(toolBlock.resultDisplay) === filePath) ? 'command'
+      : 'mention'
 }
 
 // ── Parser factory ──
@@ -255,14 +376,7 @@ function createParser() {
           toolBlock.result = block.content
           toolBlock.resultDisplay = extractToolResultText(block.content)
           toolBlock.isError = !!block.is_error
-
-          if (!toolBlock.isError) {
-            const filePath = extractPreviewFilePath(toolBlock.name, toolBlock.input, toolBlock.resultDisplay)
-            if (filePath) {
-              toolBlock.hasPreviewableFile = true
-              toolBlock.previewFilePath = filePath
-            }
-          }
+          noteProducedFile(toolBlock)
 
           if (isObject(block.content) && block.content.permissions) {
             if (block.content.result === 'approved') {
@@ -301,6 +415,9 @@ function createParser() {
             toolBlock.result = block.content
             toolBlock.resultDisplay = extractToolResultText(block.content)
             toolBlock.isError = !!block.is_error
+            // Claude Code stores each result as a message of its own — this is
+            // the path its cards take, so the file note belongs here as well
+            noteProducedFile(toolBlock)
           }
         }
       }
@@ -335,15 +452,18 @@ function createParser() {
     if (role === 'user') {
       const rawText = extractUserText(content)
       const text = stripPersonaPrefix(rawText)
-      const attachments = []
       const att = (isObject(content) && content.attachments)
         || (isObject(m.content) && (m.content.attachments || m.content.meta?.attachments))
-      if (Array.isArray(att)) attachments.push(...att.filter(Boolean))
-      return {
+      const parsed = {
         id: m.id, role: 'user', timeStr: formatTime(m.createdAt), text,
         blocks: [{ type: 'text', text, segments: [] }],
-        attachments,
+        attachments: normalizeAttachments(att),
       }
+      // Sent, but still waiting behind the answer that is running: the server
+      // leaves invokedAt empty until it picks the message up (chat.js counts
+      // these as「排队中」)
+      if (m.invokedAt === null && m.status !== 'failed') parsed.queued = true
+      return parsed
     }
 
     // Agent message
@@ -476,16 +596,24 @@ function createParser() {
     return result
   }
 
+  // Drops tool-call tracking only. Submitted question ids survive: chat.js
+  // marks a card as answered right before sending the answer, and the next
+  // reload can land before the tool_result is stored — clearing them here
+  // brought an already-answered AskUserQuestion card straight back.
   function reset() {
     _toolCallBlocks.clear()
-    _submittedQuestions.clear()
   }
 
   function markQuestionSubmitted(toolId) {
     _submittedQuestions.add(toolId)
   }
 
-  return { parseMessage, mergeToolCallMessages, captureExpandState, reset, markQuestionSubmitted }
+  // The answer could not be sent: allow the card to be shown again
+  function unmarkQuestionSubmitted(toolId) {
+    _submittedQuestions.delete(toolId)
+  }
+
+  return { parseMessage, mergeToolCallMessages, captureExpandState, reset, markQuestionSubmitted, unmarkQuestionSubmitted }
 }
 
 module.exports = {
@@ -502,4 +630,8 @@ module.exports = {
   buildDiff,
   buildParamSummary,
   extractPreviewFilePath,
+  noteProducedFile,
+  normalizeAttachments,
+  formatSize,
+  extOf,
 }

@@ -13,7 +13,7 @@ Claude Code 是目前最强的终端 AI 编程工具。但它绑在电脑上—�
 | **会话管理** | 终端内切换 | 手机上创建/恢复/删除会话 |
 | **消息查看** | 终端滚动 | 手机端缓存、分页、富文本渲染 |
 | **分享** | 复制粘贴 | Canvas 生成精美分享图 |
-| **传输安全** | — | 端到端加密，Relay 只见密文 |
+| **传输安全** | — | 全程 WSS（TLS），Relay 可自部署 |
 
 ## 核心问题
 
@@ -148,80 +148,31 @@ Relay 服务器只做一件事：把客户端 A 的消息原样转发给客户�
     │         │      Relay       │         │
     └─────────┘                  └─────────┘
          │                           │
-         │  消息内容对 Relay 不可见    │
-         │  (端到端加密，v2.6.1+)     │
+         │  消息原样经过 Relay         │
+         │  (WSS/TLS 传输)           │
          ▼                           ▼
-    只有两端能理解消息含义
+    两端各自处理消息含义
 ```
 
 这意味着：
 - Relay 部署简单（无状态，无数据库）
-- 安全边界清晰（Relay 不接触业务数据）
-- **已落地端到端加密**（v2.6.1 起，详见下一节）——Relay 不用改任何代码就支持
+- 职责单一（Relay 只做路由，不落盘业务数据）
+- **可以自部署**——开源之后任何人都能跑一份自己的 Relay，数据不必经过第三方（见下一节）
 
-### 为什么端到端加密？
+### 传输安全：TLS 与自部署
 
-开源意味着 Relay URL 会公开。如果不加密，Relay 运营方（或任何入侵 Relay 服务器的人）能看到所有 Claude Code 会话内容、文件读取、命令输出——这是不可接受的风险。
+小程序 ↔ Relay ↔ CLI 的两段连接都走 WSS（TLS）：链路上的第三方（公共 Wi-Fi、运营商）看不到也改不了消息。当前版本不在应用层再做端到端加密，Relay 转发的是明文业务消息——也就是说，**运行 Relay 的人能看到经过它的会话内容**。
 
-```
-开源前: Relay URL 私有 → 运营方默认可信 → 明文可接受
-开源后: Relay URL 公开 → 运营方不可信   → 必须加密
-```
+v2.6.1 起曾内置一层应用层端到端加密（X25519 + XSalsa20-Poly1305），现已移除：Relay 链路直接依赖 WSS/TLS，不再有应用层加解密的开销，也不再需要重连时的密钥协商与失配恢复。
 
-CodePocket 的解法：
+对"数据不经过别人服务器"的诉求，CodePocket 的答案是把 Relay 开源、做成可自部署：
 
 ```
-配对阶段:
-  CLI  ──► 生成 X25519 临时密钥对 (pk_c, sk_c)
-  小程序 ──► 生成 X25519 临时密钥对 (pk_p, sk_p)
-       │
-       ▼  通过 Relay 交换公钥（Relay 只看到公钥）
-       │
-  CLI:    shared = nacl.box.before(pk_p, sk_c)
-  小程序: shared = nacl.box.before(pk_c, sk_p)
-       │
-       ▼  两端算出同一个 32 字节共享密钥
-       │
-       │  Relay 拿不到 sk_c/sk_p，无法算出 shared
-       ▼
-
-传输阶段:
-  发送方: plaintext ──► XSalsa20-Poly1305(shared, nonce) ──► enc 信封
-       │
-       ▼  Relay 原样转发 enc
-       │
-  接收方: enc ──► nacl.secretbox.open(shared, nonce) ──► plaintext
+用托管 Relay:  手机 ──► 托管的 Relay ──► 电脑    （信任 Relay 运营方）
+自部署 Relay:  手机 ──► 自己的 Relay ──► 电脑    （数据只经过自己的服务器）
 ```
 
-几个关键设计选择：
-
-| 选择 | 原因 |
-|------|------|
-| **X25519 临时密钥**（而非长期密钥） | 每次连接重新协商，前向保密——某次会话密钥泄露不影响其他会话 |
-| **计数器 Nonce + 方向标签** | 同一把共享密钥下，CLI→手机以 `0xFF` 开头、手机→CLI 以 `0x00` 开头，避免两个方向重用 Nonce |
-| **不使用随机 Nonce** | 小程序的 `wx.getRandomValues` 是异步 API，每条消息一次随机调用会破坏发送流程；计数器是同步解 |
-| **只有业务字段加密** | 路由字段（`type`/`requestId`/`status`）保持明文让 Relay 仍能路由；body 进入 `enc` 信封 |
-| **向后兼容降级** | 旧版客户端不发 `e2ePubKey`，自动降级明文——升级不需要断链 |
-
-#### 重连时的通道恢复
-
-临时密钥意味着 keypair 只活在进程内存里——任何一端重启（hub 崩溃、CLI 升级、电脑休眠唤醒）都会让 keypair 重置。如果重连时不重新协商，双方算出的 sharedKey 就永久错配，E2E 通道静默失效（消息能发出但解密失败，`event` 字段合并不回来，小程序看到的就是"不刷新"）。
-
-CodePocket 让 Relay 在重连路径上补发握手消息：
-
-```
-场景: hub 重启 → keypair 轮换；client 用旧 clientToken 重连
-
-  client ──► relay: pair(clientToken=旧, e2ePubKey=轮换后新公钥)
-  relay 做两件事:
-    1. relay ──► client: paired(hubE2EPubKey=hub 当前公钥)   ← 让 client 重建 sharedKey
-    2. relay ──► hub:     client-connected(clientE2EPubKey=client 新公钥) ← 让 hub 重建 sharedKey
-  双方各自 nacl.box.before() 重算出一致的新 sharedKey，counter 归零
-```
-
-三条重连路径（hub 用 `sessionToken` 重连、client 用 `clientToken` 重连、client 用 `sessionToken` 重连）都会触发补发，所以 hub/CLI/小程序任一重启都能在下次 WebSocket 重连（通常 3 秒内）后自动恢复 E2E，无需重新配对或杀进程。
-
-这条设计让自部署 Relay 也能"零信任"：即使你把 Relay 部署在不可信的 VPS 上，会话内容也不会泄露给运营方。
+Relay 本身无状态（只持久化 `keys.json`），一条 `deploy-relay.sh` 就能在自己的服务器上跑起来，小程序里填上地址即可切换。
 
 ### 为什么用 Canvas 渲染分享图？
 
@@ -281,6 +232,6 @@ CodePocket 存在的原因可以归结为一句话：
 
 > **Claude Code 绑定在终端上，但开发者不是。**
 
-通过五层架构（小程序 → Relay → Connector → Hub → Claude Code），CodePocket 让开发者用手机控制远程的 AI 编程会话。不只是"远程终端"——手机的原生能力（GPS、日历、剪贴板）通过 MCP 暴露给 Claude，使 AI 获得了超越电脑边界的感知力。开源之后，所有 Relay 流量端到端加密，Relay 服务器只看到密文，自部署也能零信任。
+通过五层架构（小程序 → Relay → Connector → Hub → Claude Code），CodePocket 让开发者用手机控制远程的 AI 编程会话。不只是"远程终端"——手机的原生能力（GPS、日历、剪贴板）通过 MCP 暴露给 Claude，使 AI 获得了超越电脑边界的感知力。开源之后 Relay 也可以自部署，数据不必经过第三方服务器。
 
-每一个架构决策都服务于这个目标：微信小程序触达成本最低，Relay 穿透 NAT，Connector 桥接协议，Hub 管理进程，Claude Code 干活，端到端加密让中间人无法窥探。没有多余的一层。
+每一个架构决策都服务于这个目标：微信小程序触达成本最低，Relay 穿透 NAT，Connector 桥接协议，Hub 管理进程，Claude Code 干活，WSS 传输保证链路不被窃听。没有多余的一层。

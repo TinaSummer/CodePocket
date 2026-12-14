@@ -1,6 +1,7 @@
 const MOCK = false
 
 const { providerOf, capsOf, normalizeProviders, FALLBACK_PROVIDERS, setCachedProviders, PROVIDERS } = require('../../utils/providers')
+const phoneActions = require('../../utils/phone-actions')
 
 function formatRelative(ts) {
   if (!ts) return ''
@@ -10,6 +11,10 @@ function formatRelative(ts) {
   if (diff < 86400000) return `${Math.floor(diff / 3600000)} 小时前`
   return `${Math.floor(diff / 86400000)} 天前`
 }
+
+// How long the background connect may stay unpaired before the list shows a
+// "cannot connect" state. The client keeps retrying on its own regardless.
+const CONNECT_WATCHDOG_MS = 12000
 
 function mapSession(s) {
   const meta = s.metadata || {}
@@ -33,10 +38,15 @@ function mapSession(s) {
 }
 
 Page({
+  // Phone-tool confirm modal (shared with chat/settings; app.js does the dispatching)
+  ...phoneActions.pageHandlers,
+
   data: {
     sessions: [],
     loading: false,
     hubOffline: false,
+    rateLimited: false,   // relay answered pair-error rate_limited
+    connectFailed: false, // relay never became ready → show a retry state
     editing: false,
     selectedIds: [],
     showNewSession: false,
@@ -49,9 +59,13 @@ Page({
     spawnProviders: [],
     newSessionProvider: '',
     currentProviderLabel: 'Claude',
+    // Role picker — only for the picked agent's roles (none → hidden)
+    newSessionPersonas: [],
+    newSessionPersona: '',
     // List filter chips — only rendered when ≥2 providers actually present
     providerChips: [],
     providerFilter: '',
+    phoneModal: { visible: false, actionId: '', tool: '', params: {} },
   },
 
   onShareAppMessage() {
@@ -109,12 +123,27 @@ Page({
     // Cold start: WS not ready yet. Don't bounce to setup — cached list is
     // already rendered; the background pair triggers reload via onWsEvent.
     if (!relay.isReady()) {
+      // A rate-limit pause gets its own state — the generic "终端未连接" hint
+      // told rate-limited users to start a terminal that was already running
+      if (relay.isRateLimited()) {
+        this.setData({ loading: false, rateLimited: true, connectFailed: false })
+        return
+      }
       relay.autoConnect((msg) => this.onWsEvent(msg))
       if (!this.data.sessions.length) this.setData({ loading: true })
+      // The socket may never come up (relay unreachable, wrong address). With
+      // no deadline `loading` stayed true forever — and since nothing renders
+      // for it, the page was blank except the "+" button.
+      this._armConnectWatchdog()
       return
     }
     // Keep showing cached content instead of flashing a spinner over it
-    this.setData({ loading: this.data.sessions.length === 0, hubOffline: false })
+    this.setData({
+      loading: this.data.sessions.length === 0,
+      hubOffline: false,
+      rateLimited: false,
+      connectFailed: false,
+    })
     try {
       const data = await relay.getSessions()
       // Empty/undecryptable response — keep current list
@@ -198,7 +227,35 @@ Page({
     const list = spawnProviders || this.data.spawnProviders
     const pick = list.find(p => p.key === key) || list[0]
     if (!pick) return
-    this.setData({ newSessionProvider: pick.key, currentProviderLabel: pick.label })
+    this.setData({ newSessionProvider: pick.key, currentProviderLabel: pick.label, ...this._personaState(pick) })
+  },
+
+  // The picked agent's roles, with its default one selected
+  _personaState(pick) {
+    const personas = (pick && Array.isArray(pick.personas)) ? pick.personas : []
+    return {
+      newSessionPersonas: personas,
+      newSessionPersona: personas.some(p => p.id === pick.defaultPersona)
+        ? pick.defaultPersona
+        : (personas[0] ? personas[0].id : ''),
+    }
+  },
+
+  onPickPersona(e) {
+    const { id } = e.currentTarget.dataset
+    if (id) this.setData({ newSessionPersona: id })
+  },
+
+  // Fired when the background connect hasn't paired within CONNECT_WATCHDOG_MS
+  _armConnectWatchdog() {
+    if (this._connectTimer) clearTimeout(this._connectTimer)
+    this._connectTimer = setTimeout(() => {
+      this._connectTimer = null
+      const relay = require('../../utils/relay')
+      // hubOffline / rateLimited already explain themselves
+      if (relay.isReady() || this.data.hubOffline || relay.isRateLimited()) return
+      this.setData({ loading: false, connectFailed: true })
+    }, CONNECT_WATCHDOG_MS)
   },
 
   onWsEvent(msg) {
@@ -209,15 +266,26 @@ Page({
       return
     }
     if (msg.type === 'pair-error') {
-      // Computer not connected / throttled — show the offline hint instead
-      // of an endless spinner over an empty list.
-      if (msg.code === 'hub_offline' || msg.code === 'rate_limited') {
-        this.setData({ loading: false, hubOffline: true })
+      // Computer not connected / throttled — show a hint instead of an endless
+      // spinner over an empty list. Rate limiting gets its own state: "start
+      // the terminal" is the wrong advice when it is already running.
+      if (msg.code === 'hub_offline') {
+        this.setData({ loading: false, hubOffline: true, rateLimited: false, connectFailed: false })
+      } else if (msg.code === 'rate_limited') {
+        this.setData({ loading: false, hubOffline: false, rateLimited: true, connectFailed: false })
       }
-      // Key revoked (relay.js already cleared it) — setup re-registers.
+      // Key revoked (relay.js already cleared it) — setup re-registers. Say why
+      // first: the redirect alone just dropped the user on the setup page.
       if (msg.code === 'invalid_key') {
+        wx.showToast({ title: 'Key 已失效，请重新配对', icon: 'none', duration: 2500 })
         wx.redirectTo({ url: '/pages/setup/setup' })
       }
+      return
+    }
+    if (msg.type === 'hub-disconnected') {
+      // The computer went offline: say so above the (now stale) list instead
+      // of leaving active dots and stop buttons on screen
+      this.setData({ hubOffline: true })
       return
     }
     if (msg.type !== 'sse-event' || !msg.event) return
@@ -309,7 +377,17 @@ Page({
   },
 
   onRetryHub() {
-    this.loadSessions()
+    const relay = require('../../utils/relay')
+    // Re-pair right away rather than only re-reading the list. While a
+    // rate-limit pause is in effect retryPair() refuses — say why, instead of
+    // a button that silently did nothing.
+    if (!relay.retryPair()) {
+      wx.showToast({ title: relay.isRateLimited() ? '操作过于频繁，请 5 分钟后再试' : '请稍后重试', icon: 'none' })
+      return
+    }
+    this.setData({ hubOffline: false, rateLimited: false, connectFailed: false, loading: this.data.sessions.length === 0 })
+    this._armConnectWatchdog()
+    if (relay.isReady()) this.loadSessions()
   },
 
   // ── New session ──
@@ -324,6 +402,7 @@ Page({
       showNewSession: true, newSessionDir: '', dirEntries: [], dirLoading: false, dirError: '', _currentDir: '',
       newSessionProvider: pick ? pick.key : 'claude',
       currentProviderLabel: pick ? pick.label : 'Claude',
+      ...this._personaState(pick),
     })
     this._loadDir('~')
   },
@@ -371,7 +450,16 @@ Page({
   onGoParentDir() {
     const current = this.data._currentDir || this.data.newSessionDir.trim()
     if (!current) return
-    const parent = current.split('/').slice(0, -1).join('/') || '/'
+    // The hub may run on Windows: split on either separator and keep the drive root
+    const isWin = /^[a-zA-Z]:[\\/]/.test(current)
+    const parts = current.split(/[\\/]/).filter(Boolean)
+    let parent
+    if (isWin) {
+      // C:\Users\x -> C:\Users ; C:\x -> C:\
+      parent = parts.length > 1 ? parts[0] + '\\' + parts.slice(1, -1).join('\\') : parts[0] + '\\'
+    } else {
+      parent = '/' + parts.slice(0, -1).join('/') || '/'
+    }
     this.setData({ newSessionDir: parent })
     this._loadDir(parent)
   },
@@ -385,13 +473,15 @@ Page({
     this.setData({ spawning: true })
     const relay = require('../../utils/relay')
     const provider = this.data.newSessionProvider || 'claude'
+    const persona = this.data.newSessionPersonas.find(p => p.id === this.data.newSessionPersona)
     try {
-      const result = await relay.spawnSession(dir, provider)
+      const result = await relay.spawnSession(dir, provider, persona ? persona.id : '')
       try { wx.setStorageSync('last_spawn_provider', provider) } catch {}
       this.setData({ showNewSession: false, spawning: false })
       if (result.sessionId) {
+        // A session started with a role works in the role's own folder — name the page after the role
         wx.navigateTo({
-          url: `/pages/chat/chat?sessionId=${result.sessionId}&name=${encodeURIComponent(dir)}&provider=${provider}`,
+          url: `/pages/chat/chat?sessionId=${result.sessionId}&name=${encodeURIComponent(persona ? persona.name : dir)}&provider=${provider}`,
         })
       } else {
         wx.showToast({ title: '会话创建中...', icon: 'none' })
@@ -546,5 +636,6 @@ Page({
 
   onUnload() {
     clearTimeout(this._reloadTimer)
+    clearTimeout(this._connectTimer)
   },
 })

@@ -10,9 +10,22 @@
  *   4. bootstrap-request → workspaces; workspace-bridge-open → bridge
  *   5. RPC frames (binary, see zcodeRpc.js) with relay-level seq + rpc-frame-ack
  *   6. send: zcode-agent.sendConversationCommandV4 (envelope with type sendText)
+ *      — the same call with type "stop" ends the answer that is running
+ *        (read off ZCode 4.x's own client; its client may name the execution
+ *        to stop, and sends {} when it has none)
+ *   7. attachments: zcode-agent.attachmentBeginV4 → attachmentChunkV4 × N →
+ *      attachmentCommitV4 hands back a `ref`; sendText's payload.attachments
+ *      lists {ref, fileName, mime, bytes} (read off ZCode 4.2.0's own remote client)
  *
  * Note: the relay allows ONE terminal per device — connecting kicks the
  * user's phone/browser remote session (and vice versa).
+ *
+ * Two rules the desktop enforces, learned the hard way (ZCode 4.2.0):
+ *   - a session is only addressable through the workspace it lives in: every
+ *     other workspace gets `project.session-lineage-invalid`, so the bridge,
+ *     the task view and each RPC carry the session's own folder;
+ *   - a frame's crc32 must be 8 hex digits — unpadded, one frame in sixteen
+ *     is an invalid payload and the desktop drops the whole bridge.
  */
 const { execSync } = require('child_process')
 const crypto = require('crypto')
@@ -22,6 +35,7 @@ const path = require('path')
 
 const { WebSocket } = require('ws')
 const rpc = require('./zcodeRpc')
+const zcodeStore = require('./zcodeStore')
 
 const ZCODE_HOME = path.join(os.homedir(), '.zcode')
 const V2 = path.join(ZCODE_HOME, 'v2')
@@ -29,9 +43,60 @@ const RELAY_ORIGIN = 'https://zcode.z.ai'
 const KEYCHAIN_SERVICE = 'ZCode Credential Encryption'
 
 const LIVE_CAPS = {
-  send: true, stop: false, resume: true, approve: false, question: false,
-  attachments: false, permissionMode: false, queue: false, compact: false,
+  send: true, stop: true, resume: true, approve: false, question: false,
+  attachments: true, permissionMode: false, queue: false, compact: false,
   share: true, spawn: false,
+}
+
+// Attachment upload, the way ZCode's own remote client does it (protocol
+// limits: attachmentMaxBytes, chunks sized to stay inside a 1 MiB frame).
+const ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
+const ATTACHMENT_CHUNK_BYTES = 384 * 1024
+const ATTACHMENT_TTL_MS = 24 * 60 * 60_000   // the desktop drops an upload that no message refers to after this
+/** What the upload route returns as attachment.path; a send resolves it back to the staged ref. */
+const UPLOAD_PATH_PREFIX = 'zcode-upload:'
+
+// ── workspace choice ──
+//
+// bootstrap lists every workspace the desktop has open, in its own order:
+// project folders plus the private ones it makes for chats started without a
+// project (~/.zcode/workspace/…). The list order says nothing about which one
+// a session belongs to, so nothing is ever sent to "the first workspace".
+
+/** The desktop's private chat folders (workspacePurpose "conversation"). */
+function isPrivateWorkspace(w) {
+  return w.workspacePurpose === 'conversation' ||
+    String(w.workspacePath || '').startsWith(path.join(ZCODE_HOME, 'workspace') + path.sep)
+}
+function workspaceKey(w) { return w.workspaceIdentity || w.workspacePath }
+function sameDir(a, b) {
+  try { return !!a && !!b && path.resolve(a) === path.resolve(b) } catch { return false }
+}
+function addressable(w) {
+  return !!w && typeof w.workspacePath === 'string' && (w.kind !== 'remote' || (w.workspaceIdentity && w.remoteSessionId))
+}
+
+/** The listed workspace a session lives in; null when the desktop does not have that folder open. */
+function findWorkspace(list, directory) {
+  return directory ? list.find(w => addressable(w) && sameDir(w.workspacePath, directory)) || null : null
+}
+
+/**
+ * Workspace for something not tied to a session yet (a new conversation):
+ * the folder the desktop was last in when it is open, else the first project
+ * folder, else the first one listed.
+ */
+function defaultWorkspace(list, preferred) {
+  const usable = list.filter(addressable)
+  return findWorkspace(usable, preferred) || usable.find(w => !isPrivateWorkspace(w)) || usable[0] || null
+}
+
+/** The folder the desktop was last working in (setting.json lastActiveWorkspace), or ''. */
+function lastActiveWorkspace() {
+  try {
+    const setting = JSON.parse(fs.readFileSync(path.join(V2, 'setting.json'), 'utf8'))
+    return (setting.lastActiveWorkspace && setting.lastActiveWorkspace.workspacePath) || ''
+  } catch { return '' }
 }
 
 // ── credentials ──
@@ -124,7 +189,10 @@ class ZcodeRelayClient {
     this.streamBuffers = new Map()
     this.pending = new Map()      // rpcId → {resolve, reject}
     this.listeners = new Map()    // rpcId → handler(data)
-    this.bridge = null            // { bridgeSessionId, bridgeGeneration, workspaceKey }
+    this.bridge = null            // { bridgeSessionId, bridgeGeneration, workspaceKey, taskId?, bound? }
+    this.workspaces = []          // what the desktop listed at bootstrap (see workspaceFor)
+    this.workspacesFetchedAt = 0
+    this.defaultWorkspaceKey = '' // where a new conversation is started
     this.ready = false
     this.debug = !!process.env.CODEPOCKET_ZCODE_DEBUG
   }
@@ -227,7 +295,7 @@ class ZcodeRelayClient {
       console.log('[zcode-relay <<]', desc)
     }
     if (zt === 'mobile-task-view-request' && p.epoch) this.taskViewEpoch = p.epoch
-    if (zt === 'bootstrap-response' || zt === 'workspace-bridge-ready' || zt === 'workspace-bridge-error') {
+    if (zt === 'bootstrap-response' || zt === 'workspace-list-response' || zt === 'workspace-bridge-ready' || zt === 'workspace-bridge-error') {
       const cb = this.pending.get(p.requestId)
       if (cb) {
         this.pending.delete(p.requestId)
@@ -297,7 +365,7 @@ class ZcodeRelayClient {
         messageSeq: this.rpcSeq,
         fragmentIndex: 0, fragmentCount: 1,
         messageBytes: payload.length,
-        checksum: { algorithm: 'crc32', value: crc32(payload).toString(16) },
+        checksum: frameChecksum(payload),
         dataBase64: payload.toString('base64'),
       })
     })
@@ -367,27 +435,28 @@ class ZcodeRelayClient {
     // terminalClientSessionId used in bootstrap (verified in captured flow)
     this.terminalId = 'terminal-' + crypto.randomUUID()
     const boot = await this.request('bootstrap-request', { terminalClientSessionId: this.terminalId })
-    const workspaces = (boot.result && boot.result.workspaces) || []
-    const target = workspaces.find(w => w.kind !== 'remote' || (w.workspaceIdentity && w.remoteSessionId)) || workspaces[0]
+    this.workspaces = ((boot.result && Array.isArray(boot.result.workspaces)) ? boot.result.workspaces : []).filter(w => w && typeof w === 'object')
+    this.workspacesFetchedAt = Date.now()
+    if (!this.taskViewEpoch && boot.result && boot.result.mobileTaskViewEpoch) this.taskViewEpoch = boot.result.mobileTaskViewEpoch
+    // Nothing is tied to a session yet (a new conversation lands here), so
+    // start in a project folder rather than whichever one is listed first.
+    const target = defaultWorkspace(this.workspaces, lastActiveWorkspace())
     if (!target) throw new Error('ZCode 桌面端没有可用的项目工作区')
-    const key = target.workspaceIdentity || target.workspacePath
-    const bridgeRes = await this.request('workspace-bridge-open', {
-      terminalClientSessionId: this.terminalId,
-      bridgeSessionId: 'bridge-' + crypto.randomUUID(),
-      bridgeGeneration: 1,
-      workspaceKey: key,
-    })
-    this.bridge = {
-      bridgeSessionId: bridgeRes.bridge.bridgeSessionId,
-      bridgeGeneration: bridgeRes.bridge.bridgeGeneration || 1,
-      workspaceKey: key,
-    }
-    this.ready = true
+    this.defaultWorkspaceKey = workspaceKey(target)
 
     // Agent handshake (verified from web client): sendConversationCommandV4
     // fails with fault.connection.handshakeRequired without these two calls,
     // and command envelopes must carry the SAME clientId as the handshake.
+    // openBridge() performs it, so the id has to exist first.
     this.clientId = 'client-' + crypto.randomUUID()
+    await this.openBridge(this.defaultWorkspaceKey, null)
+    this.ready = true
+
+    notifyCb()
+    return true
+  }
+
+  async handshake() {
     await this.call('zcode-agent', 'helloConversationV4', undefined, 20000)
     await this.call('zcode-agent', 'initializeConversationV4', {
       kind: 'clientHello',
@@ -397,35 +466,204 @@ class ZcodeRelayClient {
       appVersion: 'unknown',
       capabilities: { workspaceHookReviewUi: true },
     }, 20000)
-
-    notifyCb()
-    return true
   }
 
-  async sendMessage(sessionIdRaw, text) {
+  /**
+   * Open a bridge for one workspace (optionally bound to a task) and redo the
+   * agent handshake on it. A bridge is one connection on the desktop's side,
+   * so whatever was attached to the previous one is gone.
+   */
+  async openBridge(key, taskId) {
+    // the relay binds bridge-open to the SAME terminalClientSessionId used
+    // in bootstrap (verified in captured flow)
+    const bridgeRes = await this.request('workspace-bridge-open', {
+      terminalClientSessionId: this.terminalId,
+      bridgeSessionId: 'bridge-' + crypto.randomUUID(),
+      bridgeGeneration: 1,
+      workspaceKey: key,
+      ...(taskId ? { taskId } : {}),
+    })
+    if (this.conversationListenerId !== null) this.listeners.delete(this.conversationListenerId)
+    this.conversationListenerId = null
+    this.bridge = {
+      bridgeSessionId: bridgeRes.bridge.bridgeSessionId,
+      bridgeGeneration: bridgeRes.bridge.bridgeGeneration || 1,
+      workspaceKey: key,
+      taskId: taskId || null,
+      bound: false,
+    }
+    this.rpcSeq = 0   // rpc-frame seq starts at 1 again on every bridge (verified)
+    await this.handshake()
+  }
+
+  /**
+   * The listed workspace a session lives in — the only one the desktop
+   * accepts it through. The list is fetched again (at most every 15 s) when
+   * the folder is missing, in case it was opened after the link came up.
+   * Resolves {key, path}, or null when the desktop does not have it open.
+   */
+  async workspaceFor(sessionIdRaw) {
+    const directory = zcodeStore.sessionDirectory(sessionIdRaw)
+    if (!directory) return null
+    let found = findWorkspace(this.workspaces, directory)
+    if (!found && Date.now() - this.workspacesFetchedAt > 15_000) {
+      this.workspacesFetchedAt = Date.now()
+      try {
+        const res = await this.request('workspace-list-request', {}, 8000)
+        const list = res && res.result && Array.isArray(res.result.workspaces) ? res.result.workspaces : null
+        if (list) found = findWorkspace(this.workspaces = list.filter(w => w && typeof w === 'object'), directory)
+      } catch { /* keep the list we have */ }
+    }
+    return found ? { key: workspaceKey(found), path: found.workspacePath } : null
+  }
+
+  /** Make sure the current bridge serves a session's workspace (a no-op when it already does or the folder is unknown). */
+  async ensureWorkspace(sessionIdRaw) {
+    const ws = await this.workspaceFor(sessionIdRaw)
+    if (ws && this.bridge && ws.key !== this.bridge.workspaceKey) await this.openBridge(ws.key, null)
+  }
+
+  workspacePathFor(sessionIdRaw) {
+    return zcodeStore.sessionDirectory(sessionIdRaw) || (this.bridge && this.bridge.workspaceKey) || ''
+  }
+
+  /**
+   * Send a message where the desktop can act on it: on a bridge for the
+   * session's workspace, and bound to the session when the desktop needs
+   * that (verified: a session the bridge is not bound to answers
+   * proto.sessionNotFound).
+   */
+  async sendTo(sessionIdRaw, text, attachments) {
+    await this.ensureWorkspace(sessionIdRaw)
+    let r
+    try {
+      r = await this.sendMessage(sessionIdRaw, text, attachments)
+    } catch (e) {
+      // a session this bridge cannot see is the same situation as sessionNotFound
+      if (!LINEAGE_FAULT.test(String(e && e.message || e))) throw e
+      r = { status: 'rejected', reasonCode: 'fault.subscribe.resumeFailed' }
+    }
+    if (r && r.status === 'rejected' && NEEDS_BIND.test(String(r.reasonCode || ''))) {
+      await this.bindTask(sessionIdRaw)
+      try {
+        return await this.sendMessage(sessionIdRaw, text, attachments)
+      } catch (e) {
+        throw lineageHint(sessionIdRaw, e)
+      }
+    }
+    return r
+  }
+
+  /** One conversation command, in the envelope the desktop expects: the clientId of the handshake, through the session's own workspace. */
+  async sendCommand(sessionIdRaw, type, payload) {
     if (!this.bridge) throw new Error('ZCode 中继未连接')
     const sessionId = String(sessionIdRaw).replace(/^zcode:/, '')
     const envelope = {
       commandId: crypto.randomUUID(),
       clientId: this.clientId,
       sessionId,
-      type: 'sendText',
-      payload: {
-        text,
-        mode: 'yolo',
-        planEnabled: false,
-        genUiContext: [],
-      },
+      type,
+      payload,
       issuedAt: Date.now(),
     }
-    const r = await this.call('zcode-agent', 'sendConversationCommandV4', {
-      workspacePath: this.bridge.workspaceKey.startsWith('/') ? this.bridge.workspaceKey : this.bridge.workspaceKey,
+    return this.call('zcode-agent', 'sendConversationCommandV4', {
+      workspacePath: this.workspacePathFor(sessionId),
       envelope,
     })
-    // Accepted → the user message lands in the store; notify immediately so
-    // the phone shows it without waiting for the first conversation event.
+  }
+
+  async sendMessage(sessionIdRaw, text, attachments) {
+    const payload = { text, mode: 'yolo', planEnabled: false, genUiContext: [] }
+    // attachments = [{ref, fileName, mime, bytes}] staged by uploadAttachment()
+    if (attachments && attachments.length) payload.attachments = attachments
+    const r = await this.sendCommand(sessionIdRaw, 'sendText', payload)
+    // Accepted → notify immediately, so the phone shows it without waiting for
+    // the first conversation event: from the store, or — queued behind an
+    // answer that is still running — from ZCode's queue (zcodeStore.queuedInputs).
     if (!r || r.status === 'accepted') notifyCb()
     return r
+  }
+
+  /**
+   * Stop the answer that is running: the conversation command ZCode's own
+   * client sends for it (envelope type "stop"; the id of the execution to stop
+   * is optional — its client sends {} when it has none). What happens to a
+   * message waiting behind that answer is ZCode's decision; the store tells.
+   */
+  async stopTo(sessionIdRaw) {
+    await this.ensureWorkspace(sessionIdRaw)
+    let r
+    try {
+      r = await this.sendCommand(sessionIdRaw, 'stop', {})
+    } catch (e) {
+      // a session this bridge cannot see is the same situation as sessionNotFound
+      if (!LINEAGE_FAULT.test(String(e && e.message || e))) throw lineageHint(sessionIdRaw, e)
+      r = { status: 'rejected', reasonCode: 'fault.subscribe.resumeFailed' }
+    }
+    if (r && r.status === 'rejected' && NEEDS_BIND.test(String(r.reasonCode || ''))) {
+      await this.bindTask(sessionIdRaw)
+      try {
+        r = await this.sendCommand(sessionIdRaw, 'stop', {})
+      } catch (e) {
+        throw lineageHint(sessionIdRaw, e)
+      }
+    }
+    return r
+  }
+
+  /**
+   * Stage one attachment for the next message of a session; resolves
+   * {ref, fileName, mime, bytes} for a sendText command's payload.attachments.
+   * Same sequence as ZCode's own remote client: attachmentBeginV4 →
+   * attachmentChunkV4 × N → attachmentCommitV4. The begin call answers
+   * `staging` with the chunk index to resume from (or `committed` when that
+   * upload is already in); the commit hands back the artifact ref.
+   */
+  async uploadAttachment(sessionIdRaw, file) {
+    if (!this.bridge) throw new Error('ZCode 中继未连接')
+    const bytes = file && file.bytes
+    if (!Buffer.isBuffer(bytes) || !bytes.length) throw new Error('上传内容为空')
+    if (bytes.length > ATTACHMENT_MAX_BYTES) {
+      throw new Error(`图片太大，ZCode 单个附件上限是 ${Math.round(ATTACHMENT_MAX_BYTES / 1024 / 1024)} MB`)
+    }
+    const fileName = String(file.fileName || 'image')
+    const mime = String(file.mime || 'application/octet-stream')
+    await this.ensureWorkspace(sessionIdRaw)   // staged under the session's workspace, like the message that uses it
+    const base = {
+      workspacePath: this.workspacePathFor(sessionIdRaw),
+      sessionId: String(sessionIdRaw).replace(/^zcode:/, ''),
+      uploadId: `upload-${crypto.randomUUID()}`,
+    }
+    const totalChunks = Math.ceil(bytes.length / ATTACHMENT_CHUNK_BYTES)
+    const staged = ref => ({ ref, fileName, mime, bytes: bytes.length })
+    const began = await this.call('zcode-agent', 'attachmentBeginV4', {
+      ...base,
+      fileName,
+      mime,
+      totalBytes: bytes.length,
+      totalChunks,
+      checksum: 'sha256:' + crypto.createHash('sha256').update(bytes).digest('hex'),
+    })
+    try {
+      if (began && began.state === 'committed') return staged(began.ref)
+      const next = began && began.nextChunkIndex
+      if (!Number.isInteger(next) || next < 0 || next > totalChunks) throw new Error('ZCode 附件上传进度异常')
+      for (let i = next; i < totalChunks; i++) {
+        const r = await this.call('zcode-agent', 'attachmentChunkV4', {
+          ...base,
+          chunkIndex: i,
+          dataBase64: bytes.subarray(i * ATTACHMENT_CHUNK_BYTES, (i + 1) * ATTACHMENT_CHUNK_BYTES).toString('base64'),
+        }, 60_000)
+        if (!r || r.nextChunkIndex !== i + 1) throw new Error('ZCode 附件上传进度异常')
+      }
+      const done = await this.call('zcode-agent', 'attachmentCommitV4', base, 60_000)
+      if (!done || typeof done.ref !== 'string' || !done.ref) throw new Error('ZCode 没有返回附件凭证')
+      return staged(done.ref)
+    } catch (e) {
+      // nothing may be left referring to a half-staged upload — release it, as the official client does
+      await this.call('zcode-agent', 'attachmentAbortV4', base, 10_000).catch(() => {})
+      throw e
+    }
   }
 
   /**
@@ -436,6 +674,8 @@ class ZcodeRelayClient {
    */
   async createSession() {
     if (!this.bridge) throw new Error('ZCode 中继未连接')
+    // a new conversation belongs in a project folder, not wherever the last message went
+    if (this.defaultWorkspaceKey && this.bridge.workspaceKey !== this.defaultWorkspaceKey) await this.openBridge(this.defaultWorkspaceKey, null)
     const r = await this.call('zcode-agent', 'sendConversationCommandV4', {
       workspacePath: this.bridge.workspaceKey,
       envelope: {
@@ -455,14 +695,18 @@ class ZcodeRelayClient {
     return 'zcode:' + r.result.sessionId
   }
 
-  /** Open (or re-open) the workspace bridge bound to a specific task so the
-   *  agent channel can resolve its sessionId (verified: without setting the
-   *  task view + taskId-bound bridge the send is rejected with
-   *  proto.sessionNotFound). */
+  /**
+   * Point the desktop at a session and send through a bridge bound to it
+   * (verified: without setting the task view + taskId-bound bridge the send
+   * is rejected with proto.sessionNotFound). Everything here — view, bridge,
+   * subscribe, frame upstream — goes to the session's own workspace.
+   */
   async bindTask(sessionIdRaw) {
     if (!this.bridge) throw new Error('ZCode 中继未连接')
     const sessionId = String(sessionIdRaw).replace(/^zcode:/, '')   // strip namespace prefix
-    if (this.bridge.taskId === sessionId) return
+    const ws = await this.workspaceFor(sessionId)
+    if (this.bridge.taskId === sessionId && this.bridge.bound && (!ws || ws.key === this.bridge.workspaceKey)) return
+    const key = ws ? ws.key : this.bridge.workspaceKey
     // 1. set the desktop's active task view + view state to the target session
     //    (verified from the captured web flow: both updates precede a successful send)
     if (this.taskViewEpoch) {
@@ -473,7 +717,7 @@ class ZcodeRelayClient {
         bridgeSessionId: this.bridge.bridgeSessionId,
         bridgeGeneration: this.bridge.bridgeGeneration || 1,
         view: {
-          workspacePath: this.bridge.workspaceKey,
+          workspacePath: key,
           taskId: sessionId,
         },
       })
@@ -482,69 +726,49 @@ class ZcodeRelayClient {
     this.sendPayload({
       zcode_type: 'mobile-view-state-update',
       viewState: {
-        activeWorkspaceKey: this.bridge.workspaceKey,
+        activeWorkspaceKey: key,
         activeTaskId: sessionId,
         updatedAt: Date.now(),
       },
       deviceInfo: { platform: 'web', version: '3.18.2', name: 'codepocket-connector', updatedAt: Date.now() },
     })
     await new Promise(r => setTimeout(r, 500))
-    // 2. re-open the bridge bound to the task
-    const bridgeRes = await this.request('workspace-bridge-open', {
-      terminalClientSessionId: this.terminalId,
-      bridgeSessionId: 'bridge-' + crypto.randomUUID(),
-      bridgeGeneration: 1,
-      workspaceKey: this.bridge.workspaceKey,
-      taskId: sessionId,
-    })
-    this.bridge = {
-      bridgeSessionId: bridgeRes.bridge.bridgeSessionId,
-      bridgeGeneration: bridgeRes.bridge.bridgeGeneration || 1,
-      workspaceKey: this.bridge.workspaceKey,
-      taskId: sessionId,
-    }
-    this.rpcSeq = 0
-    // 3. re-handshake on the new bridge with the same clientId
-    await this.call('zcode-agent', 'helloConversationV4', undefined, 20000)
-    await this.call('zcode-agent', 'initializeConversationV4', {
-      kind: 'clientHello',
-      protocolVersion: 3,
-      clientId: this.clientId,
-      clientKind: 'web',
-      appVersion: 'unknown',
-      capabilities: { workspaceHookReviewUi: true },
-    }, 20000)
+    // 2–3. bridge bound to the task, handshaked
+    await this.openBridge(key, sessionId)
     // 4. subscribe to the conversation — this LOADS the session in the host
     //    (host.getRevision returns null → proto.sessionNotFound without it)
-    const sub = await this.call('zcode-agent', 'subscribeConversationV4', {
-      workspacePath: this.bridge.workspaceKey,
-      sessionId,
-      visibility: 'foreground',
-    }, 30000)
-    this.conversationSub = sub && (sub.ack || sub)
+    try {
+      const sub = await this.call('zcode-agent', 'subscribeConversationV4', {
+        workspacePath: this.workspacePathFor(sessionId),
+        sessionId,
+        visibility: 'foreground',
+      }, 30000)
+      this.conversationSub = sub && (sub.ack || sub)
+    } catch (e) {
+      this.bridge.taskId = null   // not bound: the next send must try again, not skip this step
+      throw lineageHint(sessionId, e)
+    }
     // 5. attach the frame upstream — the web client's EventListen on
     //    onDynamicConversationFrame is what actually delivers deltas (the
     //    subscribe call alone never pushes events; verified the hard way).
-    if (this.conversationListenerId === null) {
-      this.conversationListenerId = ++this.rpcId
-      this.listeners.set(this.conversationListenerId, (data) => this._applyStreamFrame(data))
-      const listenFrame = rpc.encodeRequest(rpc.RT.EventListen, this.conversationListenerId, 'zcode-agent', 'onDynamicConversationFrame', {
-        workspacePath: this.bridge.workspaceKey,
-      })
-      this.rpcSeq += 1
-      this.sendPayload({
-        zcode_type: 'rpc-frame',
-        bridgeSessionId: this.bridge.bridgeSessionId,
-        bridgeGeneration: this.bridge.bridgeGeneration || 1,
-        seq: this.rpcSeq,
-        messageSeq: this.rpcSeq,
-        fragmentIndex: 0, fragmentCount: 1,
-        messageBytes: listenFrame.length,
-        checksum: { algorithm: 'crc32', value: crc32(listenFrame).toString(16) },
-        dataBase64: listenFrame.toString('base64'),
-      })
-      if (this.debug) console.log('[zcode-relay] conversation frame upstream attached, listen id:', this.conversationListenerId)
-    }
+    this.conversationListenerId = ++this.rpcId
+    this.listeners.set(this.conversationListenerId, (data) => this._applyStreamFrame(data))
+    const listenFrame = rpc.encodeRequest(rpc.RT.EventListen, this.conversationListenerId, 'zcode-agent', 'onDynamicConversationFrame', {
+      workspacePath: key,
+    })
+    this.rpcSeq += 1
+    this.sendPayload({
+      zcode_type: 'rpc-frame',
+      bridgeSessionId: this.bridge.bridgeSessionId,
+      bridgeGeneration: this.bridge.bridgeGeneration || 1,
+      seq: this.rpcSeq,
+      messageSeq: this.rpcSeq,
+      fragmentIndex: 0, fragmentCount: 1,
+      messageBytes: listenFrame.length,
+      checksum: frameChecksum(listenFrame),
+      dataBase64: listenFrame.toString('base64'),
+    })
+    this.bridge.bound = true
     if (this.debug) console.log('[zcode-relay] conversation subscribed:', JSON.stringify(this.conversationSub).slice(0, 160))
   }
 
@@ -556,7 +780,6 @@ class ZcodeRelayClient {
   }
 }
 
-// crc32 for relay checksum field (server verified it accepts; kept for wire fidelity)
 function crc32(buf) {
   let c, crc = 0xffffffff
   for (let i = 0; i < buf.length; i++) {
@@ -567,12 +790,47 @@ function crc32(buf) {
   return (crc ^ 0xffffffff) >>> 0
 }
 
+/**
+ * Checksum field of an rpc-frame. The desktop's schema wants exactly 8 hex
+ * digits: `toString(16)` alone drops leading zeros about one frame in
+ * sixteen, and such a frame is rejected as an invalid payload — which takes
+ * the whole bridge down with it.
+ */
+function frameChecksum(buf) {
+  return { algorithm: 'crc32', value: crc32(buf).toString(16).padStart(8, '0') }
+}
+
+/** A send answered this way needs the session loaded through a task-bound bridge. */
+const NEEDS_BIND = /sessionNotFound|notResident|lineage|resumeFailed/i
+const LINEAGE_FAULT = /session-lineage-invalid|resumeFailed/i
+/**
+ * The link itself failing — a call nobody answered, a socket that went away,
+ * the desktop reporting its side closed. Only these are worth a fresh
+ * connection; matching loose words here once matched a folder named "closed".
+ */
+const LINK_FAILURE = /ZCode (RPC|请求) 超时|ZCode 中继|fault\.(connection|transport|relay)\.|degraded/i
+
+/** The desktop refusing a session because its folder is not open, said in terms the phone can act on. */
+function lineageHint(sessionIdRaw, e) {
+  return LINEAGE_FAULT.test(String(e && e.message || e))
+    ? new Error(`ZCode 桌面端没有打开这个会话所在的项目（${zcodeStore.sessionDirectory(sessionIdRaw) || '未知目录'}），请先在 ZCode 里打开它再发送`)
+    : e
+}
+
 async function getClient() {
   if (client && client.ready && client.ws && client.ws.readyState === 1) return client
   if (clientPromise) return clientPromise
   clientPromise = (async () => {
     const c = new ZcodeRelayClient()
-    await c.connect()
+    try {
+      await c.connect()
+    } catch (e) {
+      // connect() can fail AFTER the socket opened (bootstrap timeout, desktop
+      // offline, handshake rejected). Close it, or the socket leaks and keeps
+      // occupying the relay's one-terminal-per-device slot.
+      c.close()
+      throw e
+    }
     client = c
     c.ws.on('close', () => { c.ready = false; if (client === c) client = null; notifyCb() })
     return c
@@ -592,35 +850,92 @@ function resetClient() {
   clientPromise = null
 }
 
-function sendMessage(sessionId, text) {
-  // Try the CURRENT bridge first — fresh sessions and already-bound sessions
-  // send directly (verified). Only sessionNotFound triggers a task re-bind;
-  // unconditional bindTask destabilizes freshly-created runtimes.
-  const direct = () => getClient().then(c => c.sendMessage(String(sessionId).replace(/^zcode:/, ''), text))
-  const withBind = () => getClient().then(async c => {
-    await c.bindTask(sessionId)
-    return c.sendMessage(String(sessionId).replace(/^zcode:/, ''), text)
-  })
-  return direct().then(r => {
-    if (r && r.status === 'rejected' && /sessionNotFound/i.test(String(r.reasonCode || ''))) {
-      return withBind()
-    }
-    return r
-  }).catch(e => {
-    const msg = String(e && e.message || e)
-    if (/超时|timeout|not ready|未连接|closed|degraded/i.test(msg)) {
-      resetClient()
-      return withBind()
-    }
-    throw e
-  })
+// ── attachments ──
+
+/** Uploads this process staged that no message has used yet: id → {sessionId, ref, fileName, mime, bytes, at}. */
+const uploads = new Map()
+
+/** Stage a file for the next message of a session; resolves the path the mini program sends back as attachment.path. */
+function upload(sessionId, file) {
+  return getClient()
+    .then(c => c.uploadAttachment(sessionId, file))
+    .then(staged => {
+      for (const [id, u] of uploads) if (Date.now() - u.at > ATTACHMENT_TTL_MS) uploads.delete(id)
+      const id = `u${crypto.randomBytes(9).toString('base64url')}`
+      uploads.set(id, { ...staged, sessionId: String(sessionId), at: Date.now() })
+      return UPLOAD_PATH_PREFIX + id
+    })
+}
+
+/** The staged uploads behind the mini program's attachments — all of them, or an error before anything is sent. */
+function attachmentsFor(sessionId, list) {
+  const out = []
+  for (const a of Array.isArray(list) ? list : []) {
+    const p = a && typeof a.path === 'string' && a.path.startsWith(UPLOAD_PATH_PREFIX) ? a.path : ''
+    const u = p ? uploads.get(p.slice(UPLOAD_PATH_PREFIX.length)) : null
+    if (!u || u.sessionId !== String(sessionId)) throw new Error('附件已失效，请重新添加')
+    out.push({ ref: u.ref, fileName: u.fileName, mime: u.mime, bytes: u.bytes })
+  }
+  return out
+}
+
+/** Why the desktop would not take a command, in words the phone can act on. */
+function refusalReason(sessionId, r, what = '这条消息') {
+  const code = String((r && r.reasonCode) || '')
+  const e = LINEAGE_FAULT.test(code)
+    ? lineageHint(sessionId, new Error(code))
+    : new Error(/sessionNotFound|notResident/i.test(code)
+      ? `ZCode 桌面端里找不到这个会话，没有接收${what}：可能已被删除，或 ZCode 没有打开它所在的项目`
+      : `ZCode 没有接收${what}（${code || '未说明原因'}）`)
+  // Not 503: relay.js answers that with a resend, and the desktop has just said no
+  e.status = 409
+  return e
+}
+
+async function sendMessage(sessionId, text, attachments) {
+  const staged = attachmentsFor(sessionId, attachments)   // async on purpose: a bad attachment rejects, it never throws
+  // The client sends on a bridge for the session's workspace and binds the
+  // session only when the desktop asks for it; unconditional binding
+  // destabilizes freshly-created runtimes.
+  const attempt = () => getClient().then(c => c.sendTo(sessionId, text, staged))
+  let r
+  try {
+    r = await attempt()
+  } catch (e) {
+    // a wedged or dropped link is the one failure worth a second try
+    if (!LINK_FAILURE.test(String(e && e.message || e))) throw e
+    resetClient()
+    r = await attempt()
+  }
+  // Refused: an error that says why — the phone used to take it as sent, and lost it
+  if (r && r.status === 'rejected') throw refusalReason(sessionId, r)
+  // an accepted message owns its uploads; a refused one leaves them for the retry
+  if (r && r.status === 'accepted') {
+    for (const a of Array.isArray(attachments) ? attachments : []) uploads.delete(String(a.path).slice(UPLOAD_PATH_PREFIX.length))
+  }
+  return r
+}
+
+/** The phone's 中止: stop the answer a session is running now (see ZcodeRelayClient.stopTo). */
+async function stopSession(sessionId) {
+  const attempt = () => getClient().then(c => c.stopTo(sessionId))
+  let r
+  try {
+    r = await attempt()
+  } catch (e) {
+    if (!LINK_FAILURE.test(String(e && e.message || e))) throw e
+    resetClient()
+    r = await attempt()
+  }
+  if (r && r.status === 'rejected') throw refusalReason(sessionId, r, '停止请求')
+  return r
 }
 
 function createSession() {
   const attempt = () => getClient().then(c => c.createSession())
   return attempt().catch(e => {
     const msg = String(e && e.message || e)
-    if (/超时|timeout|not ready|未连接|closed|degraded/i.test(msg)) {
+    if (LINK_FAILURE.test(msg)) {
       resetClient()
       return attempt()
     }
@@ -638,7 +953,11 @@ function peekStreamOverlay(sessionId) {
 }
 
 module.exports = {
-  LIVE_CAPS, readDeviceConfig, readJwt,
-  getClient, sendMessage, createSession, isReady, liveInfo, onSessionEvent,
+  LIVE_CAPS, ATTACHMENT_MAX_BYTES, UPLOAD_PATH_PREFIX, readDeviceConfig, readJwt,
+  getClient, sendMessage, stopSession, upload, createSession, isReady, liveInfo, onSessionEvent,
   peekStreamOverlay,
+  // for the connector's tests: the envelope logic is on the client, and the
+  // real one opens a socket to ZCode's relay in its constructor chain
+  ZcodeRelayClient,
+  refusalReason,
 }

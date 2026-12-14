@@ -1,0 +1,26 @@
+<view class="fp-page">
+  <!-- No payload: this page was reached without going through 预览 -->
+  <view wx:if="{{failed}}" class="fp-empty">
+    <text class="fp-empty-title">内容已失效</text>
+    <text class="fp-empty-hint">回到对话，重新点一次「预览」</text>
+  </view>
+
+  <block wx:else>
+    <scroll-view class="fp-scroll" scroll-y enhanced show-scrollbar="{{false}}">
+      <text class="fp-text" user-select="{{true}}">{{text}}</text>
+      <view wx:if="{{note}}" class="fp-note">
+        <text>{{note}}</text>
+      </view>
+    </scroll-view>
+
+    <!-- 底栏：文件在哪，以及一键复制全文 -->
+    <view class="fp-bar">
+      <view wx:if="{{path}}" class="fp-path" hover-class="fp-path-hover" bindtap="onCopyPath">
+        <text class="fp-path-text">{{path}}</text>
+      </view>
+      <view class="fp-copy" hover-class="fp-copy-hover" bindtap="onCopyText">
+        <text>复制全文</text>
+      </view>
+    </view>
+  </block>
+</view>

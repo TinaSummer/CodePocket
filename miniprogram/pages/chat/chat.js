@@ -7,12 +7,53 @@
  *   - { type: 'permission', requestId, tool, input, questions, selectedAnswers }
  */
 
-const { createParser, formatTime, isObject, generateId, unwrapEnvelope, extractToolResultText } = require('../../utils/message-parser')
+const { createParser, formatTime, isObject, generateId, unwrapEnvelope, extractToolResultText, normalizeAttachments, formatSize, extOf, noteProducedFile } = require('../../utils/message-parser')
 const { PROVIDERS, DEFAULT_CAPS, providerOf, capsOf, kindLabel } = require('../../utils/providers')
 const imageCache = require('../../utils/image-cache')
+const phoneActions = require('../../utils/phone-actions')
 
 // Create a parser instance for this page
 const parser = createParser()
+
+// How long an optimistic local_ bubble may survive reloads on which the server
+// doesn't show it yet (ms). Beyond this the server is the source of truth.
+const LOCAL_BUBBLE_TTL = 30000
+
+/**
+ * True when the server page already contains the message behind the optimistic
+ * bubble. Best signal is the hub echoing our localId (on the raw server rows —
+ * parsed messages don't carry it); agents that don't echo it (zcode) fall back
+ * to a same-text user message that appeared after the newest message both
+ * views share.
+ */
+function serverHasSend(prev, merged, raw, localMsg) {
+  if (localMsg.localId && raw.some(m => m && m.localId === localMsg.localId)) return true
+  let anchor = -1
+  for (let i = prev.length - 2; i >= 0 && anchor < 0; i--) {
+    if (!prev[i] || !prev[i].id || String(prev[i].id).startsWith('local_')) continue
+    anchor = merged.findIndex(m => m && m.id === prev[i].id)
+  }
+  if (anchor < 0) {
+    // No shared history in this page: only trust an exact match at the very end
+    const tail = merged[merged.length - 1]
+    return !!(tail && tail.role === 'user' && tail.text === localMsg.text)
+  }
+  for (let i = merged.length - 1; i > anchor; i--) {
+    const m = merged[i]
+    if (m && m.role === 'user' && m.text === localMsg.text) return true
+  }
+  return false
+}
+
+// Index of the optimistic bubble a server user-echo belongs to, or -1
+function findLocalBubble(list, rawMsg, parsed) {
+  for (let i = list.length - 1; i >= Math.max(0, list.length - 5); i--) {
+    const m = list[i]
+    if (!m || m.role !== 'user' || !String(m.id || '').startsWith('local_')) continue
+    if ((m.localId && rawMsg.localId && m.localId === rawMsg.localId) || m.text === parsed.text) return i
+  }
+  return -1
+}
 
 // ── Page-specific utility functions ──
 
@@ -41,6 +82,15 @@ function readFileAsBase64(filePath) {
 const IMAGE_MAX_DIMENSION = 1600
 const IMAGE_COMPRESS_THRESHOLD = 200 * 1024 // 200 KB
 const IMAGE_SECOND_PASS_THRESHOLD = 400 * 1024 // 400 KB
+const MAX_FILE_BYTES = 50 * 1024 * 1024 // the computer's own ceiling (hub and Deva)
+// Files worth a card under the reply: pictures, documents, archives, media —
+// and, when a command says it wrote them, text documents. Code stays behind
+// the tool card's 预览: a coding turn touches too many files to card them all.
+const MEDIA_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'heic', 'heif',
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+  'zip', 'tar', 'gz', 'tgz', '7z', 'rar', 'dmg', 'mp3', 'wav', 'm4a', 'mp4', 'mov', 'm4v', 'mkv']
+const DOCUMENT_TEXT_EXTS = ['md', 'markdown', 'txt', 'csv', 'tsv', 'html', 'htm']
+const MAX_FILE_CARDS = 6
 
 function getImageInfoAsync(src) {
   return new Promise((resolve) => {
@@ -132,13 +182,43 @@ function detectImageType(filePath) {
   return { ext: 'jpg', mimeType: 'image/jpeg' }
 }
 
-function isImageExt(ext) {
-  return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'].includes(ext)
+// A file picked from a chat is sent as a file, images included — the 图片
+// picker is the way to send a picture as a picture.
+const FILE_MIMES = {
+  pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', csv: 'text/csv',
+  json: 'application/json', xml: 'application/xml', html: 'text/html',
+  zip: 'application/zip', gz: 'application/gzip', tar: 'application/x-tar',
+  '7z': 'application/x-7z-compressed', rar: 'application/vnd.rar',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  mp3: 'audio/mpeg', mp4: 'video/mp4', mov: 'video/quicktime',
+}
+
+/** wx.chooseMessageFile's entry, with what the chip and the upload need. */
+function describeFile(f) {
+  const name = String(f.name || 'file')
+  const size = f.size || 0
+  const ext = extOf(name)
+  return {
+    path: f.path,
+    name,
+    size,
+    mimeType: FILE_MIMES[ext] || 'application/octet-stream',
+    ext: ext ? ext.toUpperCase() : 'FILE',
+    sizeText: formatSize(size),
+  }
 }
 
 // ── Page ──
 
 Page({
+  // Phone-tool confirm modal (shared with index/settings; app.js does the dispatching)
+  ...phoneActions.pageHandlers,
+
   data: {
     sessionId: '',
     messages: [],
@@ -150,7 +230,6 @@ Page({
     providerLabel: 'Claude',
     caps: { ...DEFAULT_CAPS },
     thinking: false,
-    thinkingSeconds: 0,
     sending: false,
     scrollToId: '',
     scrollAnimated: true,
@@ -159,7 +238,10 @@ Page({
     aborting: false,
     uploading: false,
     selectedImages: [], // [{ path, base64, size }]
+    selectedFiles: [], // [{ path, name, size, mimeType, ext, sizeText }]
+    uploadNote: '', // "正在发送 x.pdf · 40%" while a file is on its way
     remoteControlled: false,
+    linkDown: '', // status line while the relay/hub link is unusable ('' = fine)
     yoloMode: false,
     queuedCount: 0,
     wallpaperClass: '',
@@ -180,9 +262,6 @@ Page({
     loadingMore: false,
   },
 
-  // Thinking timer (not reactive, stored on page instance)
-  _thinkingTimer: null,
-  _thinkingStartTime: 0,
   _isNearBottom: true,
   _viewportHeight: 0,
   _userDragging: false, // true between binddragstart / binddragend (user touch only)
@@ -201,6 +280,8 @@ Page({
     if (!a || !b) return false
     if (a.id !== b.id || a.role !== b.role || a._hidden !== b._hidden) return false
     if (a.text !== b.text || a.hasProcess !== b.hasProcess || a.procCount !== b.procCount || a.processOpen !== b.processOpen) return false
+    //「排队中」on the bubble goes when the server picks the message up
+    if (!!a.queued !== !!b.queued) return false
     const al = a.liveItems || [], bl = b.liveItems || []
     if (al.length !== bl.length) return false
     for (let i = 0; i < al.length; i++) {
@@ -216,17 +297,33 @@ Page({
     if (ab.length !== bb.length) return false
     for (let i = 0; i < ab.length; i++) {
       const x = ab[i], y = bb[i]
+      // Identity first: a permission card rebuilt for ANOTHER request is a
+      // change even when every rendered flag matches. Without this the pending
+      // card kept showing an already-resolved request and 允许 sent its stale
+      // requestId. (Scoped to permission cards: a tool-call block falls back to
+      // a random id when the hub sends none, and comparing that would re-write
+      // the message — and reset its expanded state — on every refresh.)
+      if (x.name !== y.name || x.isError !== y.isError) return false
+      if (x.type === 'permission' &&
+          (x.requestId !== y.requestId || x.toolId !== y.toolId || x.tool !== y.tool ||
+           JSON.stringify(x.questions) !== JSON.stringify(y.questions))) return false
       if (x.type !== y.type || x.state !== y.state || x.text !== y.text ||
           x.expanded !== y.expanded || x._isProc !== y._isProc ||
+          x._isInterText !== y._isInterText ||
           x._isLatestThinking !== y._isLatestThinking ||
           x.resultDisplay !== y.resultDisplay || x.hidden !== y.hidden) return false
+      // The file a card names once it has its result (预览, and the file card
+      // under the reply): a card that completed live has none until a reload
+      // brings them — that reload must reach the screen
+      if (x.hasPreviewableFile !== y.hasPreviewableFile || x.previewFilePath !== y.previewFilePath) return false
       if (x.type === 'tool-group') {
         const xt = x.tools || [], yt = y.tools || []
         if (xt.length !== yt.length) return false
         for (let j = 0; j < xt.length; j++) {
           if (xt[j].toolId !== yt[j].toolId || xt[j].state !== yt[j].state ||
               xt[j].expanded !== yt[j].expanded || xt[j]._showLive !== yt[j]._showLive ||
-              xt[j].resultDisplay !== yt[j].resultDisplay) return false
+              xt[j].resultDisplay !== yt[j].resultDisplay || xt[j].isError !== yt[j].isError ||
+              xt[j].hasPreviewableFile !== yt[j].hasPreviewableFile || xt[j].previewFilePath !== yt[j].previewFilePath) return false
         }
       }
     }
@@ -264,6 +361,28 @@ Page({
     if (hasMsgPatch || Object.keys(extraData).length > 0) {
       this.setData(patch)
     }
+  },
+
+  // A picture that only exists on the computer arrives as a file chip: pull it
+  // in (utils/remote-images, one at a time) and swap the chip for the picture
+  _fetchRemoteImages(list) {
+    const sessionId = this.data.sessionId
+    require('../../utils/remote-images').fetch(list, sessionId, (attPath, localPath) => {
+      // The page may have moved to another chat while the picture was loading
+      if (this.data.sessionId !== sessionId) return
+      const patch = {}
+      const messages = this.data.messages || []
+      messages.forEach((m, mi) => {
+        const atts = (m && m.attachments) || []
+        atts.forEach((att, ai) => {
+          if (!att || att.path !== attPath || att.previewUrl) return
+          att.previewUrl = localPath
+          att.isImage = true
+          patch[`messages[${mi}].attachments[${ai}]`] = att
+        })
+      })
+      if (Object.keys(patch).length) this.setData(patch)
+    })
   },
 
   _messagesChanged(prev, next) {
@@ -361,15 +480,13 @@ Page({
     this.setData({ cardMode: wx.getStorageSync('chat_card_style') === '1' })
 
     const relay = require('../../utils/relay')
-    if (!relay.isConnected()) {
-      if (!relay.autoConnect((msg) => this.onWsEvent(msg))) {
-        wx.redirectTo({ url: '/pages/setup/setup' })
-        return
-      }
-    } else {
-      relay.autoConnect((msg) => this.onWsEvent(msg))
+    // autoConnect answers "cannot connect" when there is no key to pair with —
+    // never set up, or revoked (relay.js wipes it after invalid_key): only the
+    // setup page can issue a new one
+    if (!relay.autoConnect((msg) => this.onWsEvent(msg))) {
+      wx.redirectTo({ url: '/pages/setup/setup' })
+      return
     }
-    relay.onPhoneAction((msg) => this.onPhoneAction(msg))
     // Clean up expired (>7 days) local cached images in background
     imageCache.cleanupExpiredImages()
 
@@ -417,7 +534,6 @@ Page({
     }
 
     relay.ensureAlive((msg) => this.onWsEvent(msg))
-    relay.onPhoneAction((msg) => this.onPhoneAction(msg))
     // Re-measure viewport — keyboard show/hide during previous session
     // invalidates the cached height and misfires near-bottom detection
     this._measureViewport()
@@ -442,10 +558,10 @@ Page({
     const key = `draft_${this.data.sessionId}`
     if (text) wx.setStorageSync(key, text)
     else wx.removeStorageSync(key)
-    this.stopThinkingTimer()
     if (this._reloadTimer) { clearTimeout(this._reloadTimer); this._reloadTimer = null }
     if (this._detailTimer) { clearTimeout(this._detailTimer); this._detailTimer = null }
     if (this._saveCacheTimer) { clearTimeout(this._saveCacheTimer); this._saveCacheTimer = null }
+    if (this._yoloTimer) { clearTimeout(this._yoloTimer); this._yoloTimer = null }
   },
 
   /**
@@ -473,6 +589,7 @@ Page({
       // Empty/undecryptable response — keep current view, don't wipe messages
       if (!data || !Array.isArray(data.messages)) return
       const raw = data.messages
+      if (this.data.linkDown) this.setData({ linkDown: '' })
       this._hasMoreMessages = !!data.page?.hasMore
       this._nextBeforeSeq = data.page?.nextBeforeSeq || null
       // Track highest seq for 0-RTT SSE gap detection
@@ -492,7 +609,7 @@ Page({
       const prevState = parser.captureExpandState(this.data.messages)
       const merged = parser.mergeToolCallMessages(messages, prevState)
       imageCache.enrichMessagesWithLocalImages(merged)
-      this._applyProcessFlags(merged)
+      this._fetchRemoteImages(merged)
 
       // Detect queued messages (user messages with invokedAt === null)
       let queuedCount = 0
@@ -502,6 +619,27 @@ Page({
           queuedCount++
         }
       }
+
+      // Protect just-sent user messages from being wiped by a reload that
+      // races ahead of the server persisting them (zcode writes async).
+      // If the current list ends with a local user message that the server
+      // response doesn't yet contain, keep it appended — but only until the
+      // server has it, and never for long: re-appending unconditionally left
+      // a duplicate bubble after the reply whenever one reload landed after
+      // the agent had already answered.
+      if (this.data.messages.length > 0) {
+        const prev = this.data.messages
+        const lastMsg = prev[prev.length - 1]
+        if (lastMsg && lastMsg.role === 'user' && String(lastMsg.id || '').startsWith('local_') &&
+            Date.now() - (lastMsg._sentAt || 0) <= LOCAL_BUBBLE_TTL &&
+            !serverHasSend(prev, merged, raw, lastMsg)) {
+          merged.push(lastMsg)
+        }
+      }
+
+      // After the two steps above: which message is "live" is decided from
+      // how the list ends (see _applyProcessFlags)
+      this._applyProcessFlags(merged, queuedCount)
 
       // Fetch pending permissions + remote state from session detail
       let remoteControlled = false
@@ -527,52 +665,40 @@ Page({
         }
 
         if (pendingKeys.length > 0) {
-          // Auto-approve if YOLO mode is on
+          // Auto-approve if YOLO mode is on — fire-and-forget, then fall
+          // through: the messages fetched above must still be committed. (The
+          // old awaited loop returned early, so nothing new reached the screen
+          // for as long as a request stayed pending.)
           if (this.data.yoloMode) {
-            for (const reqId of pendingKeys) {
-              try { await relay.approvePermission(this.data.sessionId, reqId) } catch {}
-            }
-            // Reload after auto-approving
-            setTimeout(() => this.loadMessages(), 500)
-            return
+            this._yoloAutoApprove(pendingKeys)
+          } else {
+            const permBlocks = pendingKeys.map(reqId => {
+              const req = requests[reqId]
+              return {
+                type: 'permission',
+                requestId: reqId,
+                tool: req.tool || '',
+                input: typeof req.arguments === 'string' ? req.arguments : JSON.stringify(req.arguments || ''),
+                // Hub normalizes vendor approval types → kind; unknown = generic
+                kind: req.kind || '',
+                kindLabel: kindLabel(req.kind),
+                // Tool prompts carry no options; agents with their own question
+                // cards (Deva's ask_user) send them so the card is answerable here
+                questions: req.questions || [],
+                selectedAnswers: {},
+              }
+            })
+            merged.push({
+              id: 'pending-perms',
+              role: 'agent',
+              timeStr: '',
+              blocks: permBlocks,
+            })
           }
-
-          const permBlocks = pendingKeys.map(reqId => {
-            const req = requests[reqId]
-            return {
-              type: 'permission',
-              requestId: reqId,
-              tool: req.tool || '',
-              input: typeof req.arguments === 'string' ? req.arguments : JSON.stringify(req.arguments || ''),
-              // Hub normalizes vendor approval types → kind; unknown = generic
-              kind: req.kind || '',
-              kindLabel: kindLabel(req.kind),
-              questions: [],
-              selectedAnswers: {},
-            }
-          })
-          merged.push({
-            id: 'pending-perms',
-            role: 'agent',
-            timeStr: '',
-            blocks: permBlocks,
-          })
+        } else {
+          this._yoloRetries = 0  // nothing pending: a later retry starts fast again
         }
       } catch {}
-
-      // Protect just-sent user messages from being wiped by a reload that
-      // races ahead of the server persisting them (zcode writes async).
-      // If the current list ends with a local user message that the server
-      // response doesn't yet contain, keep it appended.
-      if (this.data.messages.length > 0) {
-        const lastMsg = this.data.messages[this.data.messages.length - 1]
-        if (lastMsg && lastMsg.role === 'user' && String(lastMsg.id || '').startsWith('local_')) {
-          const hasNewUser = merged.length > 0 && merged[merged.length - 1] &&
-            merged[merged.length - 1].role === 'user' &&
-            merged[merged.length - 1].text === lastMsg.text
-          if (!hasNewUser) merged.push(lastMsg)
-        }
-      }
 
       // Skip update if messages haven't actually changed
       const prevLen = this.data.messages.length
@@ -596,7 +722,7 @@ Page({
       }
 
       // Detect if agent is still actively processing
-      if (!this.data.aborting && !this._aborted) {
+      if (!this.data.aborting && !this._abortLatchBlocks(sessionDetail?.session?.thinking)) {
         // Prefer Hub's authoritative thinking state when available
         const hubThinking = sessionDetail?.session?.thinking
         let isActive = (hubThinking != null) ? !!hubThinking : undefined // undefined = unknown, fall back to heuristic
@@ -621,10 +747,8 @@ Page({
         }
 
         if (isActive && !this.data.thinking) {
-          this.setData({ thinking: true, thinkingSeconds: 0 })
-          this.startThinkingTimer()
+          this.setData({ thinking: true })
         } else if (!isActive && this.data.thinking) {
-          this.stopThinkingTimer()
           this.setData({ thinking: false })
           // Turn finished — intermediate blocks hide themselves via the
           // render condition (!_isProc || processOpen || live); no data
@@ -633,6 +757,12 @@ Page({
       }
     } catch (e) {
       console.error('[chat] loadMessages failed', e)
+      // Say why nothing is arriving instead of failing silently
+      const m = (e && e.message) || ''
+      if (relay.isRateLimited()) this.setData({ linkDown: '操作过于频繁，稍后自动重试' })
+      else if (m.indexOf('Hub offline') >= 0) this.setData({ linkDown: '终端未连接' })
+      else if (m === 'Request timeout') this.setData({ linkDown: '连接超时' })
+      else if (e && e.status === 503) this.setData({ linkDown: '未连接到服务' })
     } finally {
       this._loadingMessages = false
       if (this._needsReload) {
@@ -697,6 +827,7 @@ Page({
       const prevState = parser.captureExpandState(this.data.messages)
       const merged = parser.mergeToolCallMessages(allRaw, prevState)
       imageCache.enrichMessagesWithLocalImages(merged)
+      this._fetchRemoteImages(merged)
 
       // Append current messages (re-parsed with fresh parser state)
       const currentParsed = this.data.messages.map(m => ({ ...m }))
@@ -739,9 +870,13 @@ Page({
         this._hasMoreMessages = cached.hasMore || false
         this._nextBeforeSeq = cached.nextBeforeSeq || null
         imageCache.enrichMessagesWithLocalImages(cached.messages)
+        this._fetchRemoteImages(cached.messages)
         this._applyProcessFlags(cached.messages)
-        this.setData({ messages: cached.messages, lastAgentId: this._lastAgentId || '' })
-        this.scrollToBottom()
+        // Scroll once the cached list is actually rendered (setData callback),
+        // not on a blind timer that can fire against a half-laid-out list
+        this.setData({ messages: cached.messages, lastAgentId: this._lastAgentId || '' }, () => {
+          this.scrollToBottom()
+        })
       }
     } catch {}
   },
@@ -788,6 +923,42 @@ Page({
     }, delayMs)
   },
 
+  // YOLO: approve every pending request — fire-and-forget, at most one approve
+  // in flight per request — and look again later with backoff. The old loop
+  // awaited each approve and re-polled every 400–500ms with no cap (~250
+  // requests/min for as long as an approval kept failing).
+  _yoloAutoApprove(pendingKeys) {
+    const relay = require('../../utils/relay')
+    if (!this._yoloInflight) this._yoloInflight = new Set()
+    for (const reqId of pendingKeys) {
+      if (this._yoloInflight.has(reqId)) continue
+      this._yoloInflight.add(reqId)
+      relay.approvePermission(this.data.sessionId, reqId)
+        .catch(() => {})
+        .then(() => this._yoloInflight.delete(reqId))
+    }
+    // Consecutive retries back off (0.5s → 8s) and stop once nothing is pending
+    this._yoloRetries = Math.min((this._yoloRetries || 0) + 1, 5)
+    const delay = Math.min(500 * Math.pow(2, this._yoloRetries - 1), 8000)
+    if (this._yoloTimer) clearTimeout(this._yoloTimer)
+    this._yoloTimer = setTimeout(() => {
+      this._yoloTimer = null
+      this._refreshSessionDetail()
+    }, delay)
+  },
+
+  // The _aborted latch (set by onAbort) hides the zombie "still thinking"
+  // updates of the turn that was just aborted. It lifts as soon as the hub
+  // says that turn is over, so the NEXT turn — started here, from the
+  // terminal, or from the queue — shows its spinner and abort button again.
+  // (It used to hold until this page itself sent a message.) Returns true
+  // while thinking updates must still be ignored.
+  _abortLatchBlocks(hubThinking) {
+    if (!this._aborted) return false
+    if (hubThinking === false) this._aborted = false
+    return this._aborted
+  },
+
   async _refreshSessionDetail() {
     const relay = require('../../utils/relay')
     try {
@@ -801,12 +972,10 @@ Page({
 
       // Auto-approve in YOLO mode
       if (pendingKeys.length > 0 && this.data.yoloMode) {
-        for (const reqId of pendingKeys) {
-          try { await relay.approvePermission(this.data.sessionId, reqId) } catch {}
-        }
-        this._scheduleSessionDetailRefresh(400)
+        this._yoloAutoApprove(pendingKeys)
         return
       }
+      if (pendingKeys.length === 0) this._yoloRetries = 0  // nothing pending: a later retry starts fast again
 
       const list = (this.data.messages || []).filter((m) => m && m.id !== 'pending-perms')
       if (pendingKeys.length > 0) {
@@ -819,7 +988,7 @@ Page({
             input: typeof req.arguments === 'string' ? req.arguments : JSON.stringify(req.arguments || ''),
             kind: req.kind || '',
             kindLabel: kindLabel(req.kind),
-            questions: [],
+            questions: req.questions || [],
             selectedAnswers: {},
           }
         })
@@ -830,13 +999,11 @@ Page({
       if (remoteControlled !== this.data.remoteControlled) extra.remoteControlled = remoteControlled
       this._commitMessages(list, extra)
 
-      if (!this.data.aborting && !this._aborted && sess.thinking != null) {
+      if (!this.data.aborting && sess.thinking != null && !this._abortLatchBlocks(sess.thinking)) {
         const isActive = !!sess.thinking
         if (isActive && !this.data.thinking) {
-          this.setData({ thinking: true, thinkingSeconds: 0 })
-          this.startThinkingTimer()
+          this.setData({ thinking: true })
         } else if (!isActive && this.data.thinking) {
-          this.stopThinkingTimer()
           this.setData({ thinking: false })
           this._scheduleSaveCache()
         }
@@ -881,11 +1048,22 @@ Page({
       if (!contentArr) return
       const patch = {}
       let patched = false
+      const noted = []   // { m, tool, prefix }: the cards that got their result here
       for (const blk of contentArr) {
         if (!isObject(blk) || blk.type !== 'tool_result' || !blk.tool_use_id) continue
         const targetId = blk.tool_use_id
         const resultDisplay = extractToolResultText(blk.content)
         const isError = !!blk.is_error
+        // The card as a stored one is parsed (message-parser noteProducedFile):
+        // with its result it may name a file — 预览 on the card, a file card
+        // under the reply. Claude Code sends the result as a message of its own
+        const note = (m, tool, prefix) => {
+          tool.state = 'completed'
+          tool.resultDisplay = resultDisplay
+          tool.isError = isError
+          noteProducedFile(tool)
+          noted.push({ m, tool, prefix })
+        }
         outer: for (let mi = cur.length - 1; mi >= 0; mi--) {
           const m = cur[mi]
           if (!m || !m.blocks) continue
@@ -901,6 +1079,7 @@ Page({
               patch[`messages[${mi}].blocks[${bi}].resultDisplay`] = resultDisplay
               patch[`messages[${mi}].blocks[${bi}].isError`] = isError
               patched = true
+              note(m, b, `messages[${mi}].blocks[${bi}]`)
               if (Array.isArray(m.liveItems)) {
                 m.liveItems.forEach((lv, li) => {
                   if (lv.toolId === targetId) patch[`messages[${mi}].liveItems[${li}].state`] = 'completed'
@@ -915,6 +1094,7 @@ Page({
                   patch[`messages[${mi}].blocks[${bi}].tools[${ti}].resultDisplay`] = resultDisplay
                   patch[`messages[${mi}].blocks[${bi}].tools[${ti}].isError`] = isError
                   patched = true
+                  note(m, b.tools[ti], `messages[${mi}].blocks[${bi}].tools[${ti}]`)
                   if (Array.isArray(m.liveItems)) {
                     m.liveItems.forEach((lv, li) => {
                       if (lv.toolId === targetId) patch[`messages[${mi}].liveItems[${li}].state`] = 'completed'
@@ -928,23 +1108,44 @@ Page({
         }
       }
       if (patched) {
+        for (const { tool, prefix } of noted) {
+          for (const k of Object.keys(tool)) {
+            if (k === 'hasPreviewableFile' || k.startsWith('preview')) patch[`${prefix}.${k}`] = tool[k]
+          }
+        }
+        if (noted.some((n) => n.tool.hasPreviewableFile)) {
+          // The file card under the reply is derived from those notes
+          const filesBefore = cur.map((msg) => msg && JSON.stringify(msg.files))
+          const shownBefore = noted.map((n) => n.tool._showLive)
+          this._applyProcessFlags(cur)
+          noted.forEach((n, i) => {
+            if (n.tool._showLive !== shownBefore[i]) patch[`${n.prefix}._showLive`] = n.tool._showLive
+          })
+          cur.forEach((msg, mi) => {
+            if (msg && JSON.stringify(msg.files) !== filesBefore[mi]) patch[`messages[${mi}].files`] = msg.files
+          })
+        }
         this.setData(patch)
         this._scheduleSaveCache()
       }
       return
     }
 
-    // Case 2: user message echo — replace optimistic local_* bubble or append
+    // Case 2: user message echo — replace the optimistic local_* bubble (in
+    // place, even when an agent message already landed after it) or append
     if (parsed.role === 'user') {
       imageCache.enrichMessagesWithLocalImages([parsed])
-      const lastIdx = cur.length - 1
-      const last = cur[lastIdx]
-      if (last && last.role === 'user' && String(last.id || '').startsWith('local_') && last.text === parsed.text) {
-        if ((!parsed.attachments || parsed.attachments.length === 0) && last.attachments && last.attachments.length > 0) {
-          parsed.attachments = last.attachments
+      this._fetchRemoteImages([parsed])
+      const localIdx = findLocalBubble(cur, rawMsg, parsed)
+      const local = localIdx >= 0 ? cur[localIdx] : null
+      if (local) {
+        if ((!parsed.attachments || parsed.attachments.length === 0) && local.attachments && local.attachments.length > 0) {
+          parsed.attachments = local.attachments
         }
-        this.setData({ [`messages[${lastIdx}]`]: parsed })
+        this.setData({ [`messages[${localIdx}]`]: parsed })
       } else {
+        // A turn started elsewhere (the terminal): the abort latch must not hide it
+        this._aborted = false
         this.setData({ [`messages[${cur.length}]`]: parsed, lastAgentId: '' })
       }
       if (this._isNearBottom) this.scrollToBottom(false)
@@ -997,8 +1198,6 @@ Page({
       )
       if (isLiveWork) {
         extra.thinking = true
-        extra.thinkingSeconds = 0
-        this.startThinkingTimer()
       }
     }
     this._commitMessages(list, extra)
@@ -1009,7 +1208,30 @@ Page({
   onWsEvent(msg) {
     // Reconnected / paired — catch up anything missed while offline
     if (msg.type === 'paired') {
+      if (this.data.linkDown) this.setData({ linkDown: '' })
       this.loadMessages()
+      return
+    }
+    if (msg.type === 'pair-error') {
+      // relay.js has already dealt with storage (invalid_key wipes key + tokens
+      // and pauses pairing). Without this the page sat on an unpaired link and
+      // the next send surfaced as a bogus "network interrupted" ~40s later.
+      if (msg.code === 'invalid_key') {
+        // Same recovery as the session list: setup re-registers a key. Say why
+        // first — the redirect alone just dropped the user on the setup page.
+        wx.showToast({ title: 'Key 已失效，请重新配对', icon: 'none', duration: 2500 })
+        wx.redirectTo({ url: '/pages/setup/setup' })
+      } else if (msg.code === 'rate_limited') {
+        wx.showToast({ title: msg.error || '尝试过于频繁，请稍后重试', icon: 'none' })
+      } else if (msg.code === 'hub_offline') {
+        this.setData({ linkDown: '终端未连接' })
+      }
+      return
+    }
+    if (msg.type === 'hub-disconnected') {
+      // The computer went offline (relay dropped the hub). Stop the live
+      // indicators; the next `paired` frame reloads the real state.
+      this.setData({ linkDown: '终端未连接', thinking: false })
       return
     }
     if (msg.type !== 'sse-event') return
@@ -1051,14 +1273,15 @@ Page({
         return
       }
       let thinkingChanged = false
-      if (evt.data && typeof evt.data.thinking === 'boolean' && !this.data.aborting && !this._aborted) {
+      if (evt.data && typeof evt.data.thinking === 'boolean' && !this.data.aborting && !this._abortLatchBlocks(evt.data.thinking)) {
         if (evt.data.thinking && !this.data.thinking) {
           thinkingChanged = true
-          this.setData({ thinking: true, thinkingSeconds: 0 })
-          this.startThinkingTimer()
+          this.setData({ thinking: true })
+          // The pending "处理中..." row is appended under the last message
+          // and pushes the view off the bottom — follow it when pinned
+          if (this._isNearBottom) this.scrollToBottom(false)
         } else if (!evt.data.thinking && this.data.thinking) {
           thinkingChanged = true
-          this.stopThinkingTimer()
           this.setData({ thinking: false })
           this._scheduleSaveCache()
         }
@@ -1076,6 +1299,8 @@ Page({
     // messages-consumed only means the runner dequeued a pending user message —
     // no new message was added, so just clear the queue badge instead of pulling 50 msgs.
     if (evt.type === 'messages-consumed') {
+      // A queued message just started a new turn: the abort latch must not hide it
+      this._aborted = false
       if (this.data.queuedCount > 0) this.setData({ queuedCount: 0 })
       return
     }
@@ -1092,17 +1317,30 @@ Page({
   },
 
   /**
-   * Send a text message (with optional image attachment).
+   * Send a text message with whatever is attached: images and files.
    */
   async onSend() {
     const text = this.data.inputText.trim()
     const selectedImages = this.data.selectedImages || [] // capture before clearing
-    if ((!text && selectedImages.length === 0) || this.data.sending) return
+    const selectedFiles = this.data.selectedFiles || []
+    if ((!text && selectedImages.length === 0 && selectedFiles.length === 0) || this.data.sending) return
+
+    // Checked before anything is cleared, so an oversized file can simply be removed
+    const tooBig = selectedFiles.find((f) => f.size > MAX_FILE_BYTES)
+    if (tooBig) {
+      wx.showToast({ title: `「${tooBig.name}」超过 50 MB`, icon: 'none' })
+      return
+    }
 
     const relay = require('../../utils/relay')
     const localMsgId = `local_${Date.now()}`
+    // localId is echoed by the hub on the stored message — that is how a reload
+    // recognizes this bubble as delivered (see serverHasSend)
+    const localId = `wx_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
     const userMsg = {
       id: localMsgId,
+      localId,
+      _sentAt: Date.now(),
       role: 'user',
       text,
       timeStr: formatTime(Date.now()),
@@ -1111,7 +1349,10 @@ Page({
         text,
         segments: [],
       }],
-      attachments: selectedImages.map((img) => ({ type: 'image', previewUrl: img.path })),
+      attachments: normalizeAttachments([
+        ...selectedImages.map((img) => ({ type: 'image', previewUrl: img.path })),
+        ...selectedFiles.map((f) => ({ type: 'file', filename: f.name, mimeType: f.mimeType, size: f.size })),
+      ]),
     }
 
     const nextIdx = (this.data.messages || []).length
@@ -1119,15 +1360,14 @@ Page({
       sending: true,
       inputText: '',
       selectedImages: [],
+      selectedFiles: [],
       showActionMenu: false,
       [`messages[${nextIdx}]`]: userMsg,
       thinking: true,
       aborting: false,
-      thinkingSeconds: 0,
       lastAgentId: '', // new turn: don't live-expand the previous turn's process
     })
     this._aborted = false
-    this.startThinkingTimer()
     wx.removeStorageSync(`draft_${this.data.sessionId}`)
     this.scrollToBottom()
 
@@ -1152,15 +1392,29 @@ Page({
           path: serverPath,
         })
       }
-      await relay.sendMessage(this.data.sessionId, sendText, attachments)
-      this.setData({ sending: false })
+      for (let i = 0; i < selectedFiles.length; i++) {
+        const file = selectedFiles[i]
+        const base64 = await readFileAsBase64(file.path)
+        const uploadRes = await relay.uploadFile(this.data.sessionId, file.name, base64, file.mimeType, (done, total) => {
+          this.setData({ uploadNote: `正在发送 ${file.name} · ${Math.round((done * 100) / total)}%` })
+        })
+        if (!uploadRes || !uploadRes.path) throw new Error(`「${file.name}」上传失败`)
+        attachments.push({
+          id: `att_${Date.now()}_${selectedImages.length + i}`,
+          filename: file.name,
+          mimeType: file.mimeType,
+          size: file.size || 0,
+          path: uploadRes.path,
+        })
+      }
+      await relay.sendMessage(this.data.sessionId, sendText, attachments, localId)
+      this.setData({ sending: false, uploadNote: '' })
     } catch (err) {
       console.error('[chat] send failed', err)
-      this.stopThinkingTimer()
       // Remove optimistic bubble so retrying won't duplicate it
       const cleaned = (this.data.messages || []).filter((m) => m && m.id !== localMsgId)
-      this.setData({ sending: false, thinking: false, messages: cleaned })
-      this._offerResumeOrRetry(err, sendText, selectedImages)
+      this.setData({ sending: false, thinking: false, messages: cleaned, uploadNote: '' })
+      this._offerResumeOrRetry(err, sendText, selectedImages, selectedFiles)
     }
   },
 
@@ -1173,7 +1427,7 @@ Page({
    *  - anything else → generic "start the conversation on the terminal" modal,
    *    or the real error + retry for persistent-store agents
    */
-  async _offerResumeOrRetry(err, text, selectedImages) {
+  async _offerResumeOrRetry(err, text, selectedImages, selectedFiles) {
     const relay = require('../../utils/relay')
     const timedOut = err && err.message === 'Request timeout'
     let inactive = false
@@ -1233,7 +1487,8 @@ Page({
     wx.showModal({
       title: '发送失败',
       content: timedOut
-        ? '网络连接中断，正在自动重连，请稍后重试'
+        // A rate-limit pause looks like a dead link from here — say what it is
+        ? (relay.isRateLimited() ? '连接被暂时限流，请过几分钟再试，期间会自动重试' : '网络连接中断，正在自动重连，请稍后重试')
         : persistent
           ? ((err && err.message) || '请重试')
           : '请确认终端已启动该对话（codepocket）',
@@ -1242,8 +1497,12 @@ Page({
       success: (res) => {
         if (!res.confirm) return
         if (retry) {
-          // Restore the drafted text + images and send again
-          this.setData({ inputText: text, selectedImages: Array.isArray(selectedImages) ? selectedImages : [] })
+          // Restore the drafted text + attachments and send again
+          this.setData({
+            inputText: text,
+            selectedImages: Array.isArray(selectedImages) ? selectedImages : [],
+            selectedFiles: Array.isArray(selectedFiles) ? selectedFiles : [],
+          })
           this.onSend()
         } else {
           wx.switchTab({ url: '/pages/index/index' })
@@ -1286,6 +1545,8 @@ Page({
     const mi = parseInt(msgIdx, 10)
     const bi = parseInt(blockIdx, 10)
     const block = this.data.messages[mi]?.blocks?.[bi]
+    // A file card under the reply carries its path itself — no block behind it
+    const fromCard = !block && !!e.currentTarget.dataset.filePath
     const filePath = block?.previewFilePath || e.currentTarget.dataset.filePath
     if (!filePath) {
       wx.showToast({ title: '未找到文件路径', icon: 'none' })
@@ -1296,38 +1557,57 @@ Page({
 
     try {
       const relay = require('../../utils/relay')
+      const filePreview = require('../../utils/file-preview')
       const res = await relay.readFile(this.data.sessionId, filePath)
       wx.hideLoading()
 
-      if (!res || !res.success || !res.data || !res.data.content) {
+      if (!res || !res.success || !res.data) {
         wx.showToast({ title: (res && res.error) || '文件读取失败', icon: 'none' })
         return
       }
 
-      const { filename, content } = res.data
-      const ext = filename.includes('.') ? filename.split('.').pop().toLowerCase() : ''
-      const fs = wx.getFileSystemManager()
-      const tempPath = `${wx.env.USER_DATA_PATH}/${Date.now()}_${filename}`
-      const binary = wx.base64ToArrayBuffer(content)
-      fs.writeFileSync(tempPath, binary)
-
-      if (isImageExt(ext)) {
-        wx.previewImage({ urls: [tempPath], current: tempPath })
-      } else {
+      // Images and Office / PDF files go to WeChat's own viewers. Everything
+      // else — code, Markdown, config, what agents mostly write — has no
+      // WeChat viewer (openDocument only does Office and PDF) and is shown
+      // as text in the built-in page.
+      const file = filePreview.prepare(res.data)
+      if (file.kind === 'image') {
+        wx.previewImage({ urls: [file.tempPath], current: file.tempPath })
+      } else if (file.kind === 'document') {
         wx.openDocument({
-          filePath: tempPath,
-          fileType: ext || undefined,
+          filePath: file.tempPath,
+          fileType: file.ext || undefined,
           success: () => {},
           fail: (err) => {
             console.error('[chat] openDocument failed', err)
             wx.showToast({ title: '无法打开文件', icon: 'none' })
           }
         })
+      } else if (file.kind === 'text') {
+        const app = getApp()
+        app.filePreview = { name: res.data.filename, path: filePath, text: file.text, note: file.note }
+        wx.navigateTo({ url: '/pages/file-preview/file-preview' })
+      } else {
+        // zip and the like: nothing on the phone opens them, but WeChat can
+        // take the file and forward it to a chat
+        require('../../utils/file-open').forwardToChat(res.data)
       }
     } catch (err) {
       wx.hideLoading()
       console.error('[chat] preview file failed', err)
-      wx.showToast({ title: '文件加载失败', icon: 'none' })
+      // A card for a file that is gone is wrong from now on: drop it here and
+      // keep it out of the next reload too (a reply's cards are rebuilt from
+      // its tool cards every time)
+      if (fromCard && /ENOENT|no such file|不存在/i.test(String((err && err.message) || ''))) {
+        if (!this._goneFiles) this._goneFiles = new Set()
+        this._goneFiles.add(filePath)
+        const msg = this.data.messages[mi]
+        if (msg) this.setData({ [`messages[${mi}].files`]: (msg.files || []).filter(f => f.path !== filePath) })
+      }
+      // relay.js rejects a failed request with the server's own reason (and
+      // sets `status`): say that, not a line that fits every failure — in
+      // words, where the reason is a known one
+      wx.showToast({ title: require('../../utils/file-open').errorMessage(err), icon: 'none', duration: 2500 })
     }
   },
 
@@ -1399,6 +1679,13 @@ Page({
     const requestId = dsRequestId || block.requestId || null
     const relay = require('../../utils/relay')
 
+    // Every question needs an answer — an empty selection used to go out as an
+    // empty message (SSE path) or as an approval without answers (hub path)
+    if ((block.questions || []).some((_, i) => !answers[i])) {
+      wx.showToast({ title: '请先选择答案', icon: 'none' })
+      return
+    }
+
     if (requestId) {
       // Hub permission request — approve with answers
       relay.approvePermission(this.data.sessionId, requestId, { answers })
@@ -1430,7 +1717,11 @@ Page({
 
       relay.sendMessage(this.data.sessionId, answerText)
         .then(() => wx.showToast({ title: '已提交', icon: 'success' }))
-        .catch(() => wx.showToast({ title: '提交失败', icon: 'none' }))
+        .catch(() => {
+          // Not delivered: let the next reload bring the card back
+          parser.unmarkQuestionSubmitted(block.toolId)
+          wx.showToast({ title: '提交失败', icon: 'none' })
+        })
     }
   },
 
@@ -1527,26 +1818,6 @@ Page({
     })
   },
 
-  // ── Thinking timer ──
-
-  startThinkingTimer(resetCounter = true) {
-    if (resetCounter || !this._thinkingStartTime) {
-      this._thinkingStartTime = Date.now()
-    }
-    if (this._thinkingTimer) return
-    this._thinkingTimer = setInterval(() => {
-      const elapsed = Math.floor((Date.now() - this._thinkingStartTime) / 1000)
-      this.setData({ thinkingSeconds: elapsed })
-    }, 1000)
-  },
-
-  stopThinkingTimer() {
-    if (this._thinkingTimer) {
-      clearInterval(this._thinkingTimer)
-      this._thinkingTimer = null
-    }
-  },
-
   // ── Session control ──
 
   /**
@@ -1559,14 +1830,18 @@ Page({
     const relay = require('../../utils/relay')
     relay.abortSession(this.data.sessionId)
       .then(async () => {
-        this.stopThinkingTimer()
         this.setData({ aborting: false, thinking: false })
         wx.showToast({ title: '已中断', icon: 'none' })
         await this.loadMessages()
       })
-      .catch(() => {
-        this.stopThinkingTimer()
+      .catch((err) => {
         this.setData({ aborting: false, thinking: false })
+        // A server that answered "no" (a ZCode session the desktop would not
+        // stop, a hub that is offline) is worth a line — in silence the answer
+        // just seemed to carry on
+        if (err && err.status) {
+          wx.showToast({ title: require('../../utils/file-open').errorMessage(err).slice(0, 40), icon: 'none', duration: 2500 })
+        }
       })
   },
 
@@ -1629,6 +1904,82 @@ Page({
     } else {
       this.setData({ selectedImages: [] })
     }
+  },
+
+  /**
+   * Pick a file from a WeChat chat to attach to the next message. It is sent
+   * as-is: the computer stores it and the agent reads it by path.
+   */
+  onChooseFile() {
+    if (!this.data.caps.attachments) return
+    this.setData({ showActionMenu: false })
+    const remaining = 9 - (this.data.selectedFiles || []).length
+    if (remaining <= 0) {
+      wx.showToast({ title: '最多选择 9 个文件', icon: 'none' })
+      return
+    }
+    // wx.chooseMessageFile is a privacy API like the image picker: the
+    // official privacy prompt has to be settled before it can open
+    const relay = require('../../utils/relay')
+    relay.ensurePrivacyAuthorize()
+      .then(() => this._pickFiles(remaining))
+      .catch(() => {})   // privacy prompt declined — nothing to pick
+  },
+
+  _pickFiles(count) {
+    wx.chooseMessageFile({
+      count,
+      type: 'file',
+      success: (res) => {
+        const added = (res.tempFiles || []).filter((f) => f && f.path && f.name).map(describeFile)
+        if (added.length > 0) this.setData({ selectedFiles: [...(this.data.selectedFiles || []), ...added] })
+      },
+      fail: (err) => {
+        // Backing out is not an error; anything else must be said out loud,
+        // or the button just looks dead. errno 112 means the privacy guide
+        // does not list 「收集你选中的文件」, which disables this API.
+        const msg = String((err && err.errMsg) || '') || '无法打开文件选择'
+        if (/cancel/i.test(msg)) return
+        console.warn('[chat] chooseMessageFile failed', msg, err && err.errno)
+        wx.showModal({
+          title: '无法选择文件',
+          content: (err && err.errno === 112) || /not declared/.test(msg)
+            ? '微信要求先在小程序后台声明「收集你选中的文件」：设置 → 服务内容声明 → 用户隐私保护指引。补上后约 5 分钟生效。'
+            : /privacy/i.test(msg)
+              ? '需要先同意隐私协议，才能选择文件'
+              : msg,
+          showCancel: false,
+        })
+      },
+    })
+  },
+
+  /** Browse the computer's folders — where an agent's images and files can be opened. */
+  onOpenComputerFiles() {
+    this.setData({ showActionMenu: false })
+    wx.navigateTo({ url: `/pages/computer-files/computer-files?sessionId=${encodeURIComponent(this.data.sessionId || '')}` })
+  },
+
+  /** Remove one selected file by index (or all if no index). */
+  onRemoveFile(e) {
+    const idx = e && e.currentTarget && e.currentTarget.dataset ? e.currentTarget.dataset.index : undefined
+    if (typeof idx === 'number') {
+      this.setData({ selectedFiles: (this.data.selectedFiles || []).filter((_, i) => i !== idx) })
+    } else {
+      this.setData({ selectedFiles: [] })
+    }
+  },
+
+  /** Open a selected file where WeChat can (Office, PDF, and a few others). */
+  onOpenSelectedFile(e) {
+    const idx = e && e.currentTarget && e.currentTarget.dataset ? e.currentTarget.dataset.index : undefined
+    const file = (this.data.selectedFiles || [])[idx]
+    if (!file || !file.path) return
+    wx.openDocument({
+      filePath: file.path,
+      showMenu: true,
+      fail: () => wx.showToast({ title: '这个格式无法在微信里预览', icon: 'none' }),
+    })
   },
 
   // ── Quick commands ──
@@ -1719,105 +2070,6 @@ Page({
     wx.previewImage({ urls, current: url })
   },
 
-  // ── Phone action handling ──
-
-  onPhoneAction(msg) {
-    const { actionId, tool, params } = msg
-    // Query tools don't need confirmation
-    if (tool === 'phone_todo_list' || tool === 'phone_calendar_query') {
-      this.executePhoneAction(actionId, tool, params)
-      return
-    }
-    // Other tools need custom modal to provide user interaction context
-    // (wx APIs like addPhoneCalendar/getLocation require tap event context)
-    this.setData({
-      phoneModal: { visible: true, actionId, tool, params: params || {} },
-    })
-  },
-
-  onPhoneActionConfirm(e) {
-    const { actionId, tool, params } = e.detail
-    this.setData({ 'phoneModal.visible': false })
-    this.executePhoneAction(actionId, tool, params)
-  },
-
-  onPhoneActionCancel(e) {
-    const { actionId } = e.detail
-    const relay = require('../../utils/relay')
-    relay.sendPhoneActionResponse(actionId, false, null, '用户取消了操作')
-    this.setData({ phoneModal: { visible: false, actionId: '', tool: '', params: {} } })
-  },
-
-  async executePhoneAction(actionId, tool, params) {
-    const relay = require('../../utils/relay')
-    try {
-      let result = null
-
-      if (tool === 'phone_calendar_add') {
-        await new Promise((resolve, reject) => {
-          wx.addPhoneCalendar({
-            title: params.title || '',
-            startTime: params.startTime ? new Date(params.startTime).getTime() / 1000 : Date.now() / 1000,
-            endTime: params.endTime ? new Date(params.endTime).getTime() / 1000 : undefined,
-            description: params.description || '',
-            alarmOffset: params.reminderAlarm || 0,
-            success: resolve,
-            fail: reject,
-          })
-        })
-        result = { success: true, message: '日程已添加' }
-
-      } else if (tool === 'phone_todo_add') {
-        const todos = wx.getStorageSync('codepocket_todos') || []
-        const todo = {
-          id: `todo_${Date.now()}`,
-          title: params.title,
-          dueDate: params.dueDate || null,
-          priority: params.priority || 'medium',
-          completed: false,
-          createdAt: Date.now(),
-        }
-        todos.push(todo)
-        wx.setStorageSync('codepocket_todos', todos)
-        result = { success: true, todoId: todo.id, message: '待办已添加' }
-
-      } else if (tool === 'phone_todo_complete') {
-        const todos = wx.getStorageSync('codepocket_todos') || []
-        const idx = todos.findIndex((t) => t.id === params.todoId)
-        if (idx >= 0) {
-          todos[idx].completed = true
-          wx.setStorageSync('codepocket_todos', todos)
-          result = { success: true, message: '待办已完成' }
-        } else {
-          result = { success: false, error: '找不到该待办' }
-        }
-
-      } else if (tool === 'phone_todo_list') {
-        const todos = wx.getStorageSync('codepocket_todos') || []
-        const filter = params.filter || 'pending'
-        const filtered = filter === 'all' ? todos : todos.filter((t) => filter === 'completed' ? t.completed : !t.completed)
-        result = { success: true, todos: filtered }
-
-      } else if (tool === 'phone_notification_send') {
-        wx.showToast({ title: params.title, icon: 'none', duration: 3000 })
-        result = { success: true, message: '通知已显示' }
-
-      } else if (tool === 'phone_clipboard_write') {
-        wx.setClipboardData({ data: params.text || '' })
-        result = { success: true, message: '已复制到剪贴板' }
-
-      } else {
-        result = { success: false, error: `未知工具: ${tool}` }
-      }
-
-      relay.sendPhoneActionResponse(actionId, true, result, null)
-
-    } catch (err) {
-      console.error('[phone-action] execute failed:', err)
-      relay.sendPhoneActionResponse(actionId, false, null, err.errMsg || err.message || '执行失败')
-    }
-  },
-
   // ── Helpers ──
 
   /**
@@ -1829,8 +2081,10 @@ Page({
    * texts + tools in original chronological order.
    * While a turn is live (thinking && lastAgentId) blocks render inline.
    * Preserves user-opened toggles across reloads (keyed by message id).
+   * `queuedCount` is how many user messages are still waiting in the queue
+   * (loadMessages counts them on the raw rows; elsewhere the committed value).
    */
-  _applyProcessFlags(messages) {
+  _applyProcessFlags(messages, queuedCount = this.data.queuedCount) {
     const prevOpen = {}
     ;(this.data.messages || []).forEach((m) => {
       if (m && m.id) prevOpen[m.id] = !!m.processOpen
@@ -1838,6 +2092,7 @@ Page({
 
     let lastAgentId = ''
     let run = [] // agent messages of the current turn
+    let trailingUsers = 0 // user messages after the last agent message
     const flushRun = () => {
       if (!run.length) { run = []; return }
       const last = run[run.length - 1]
@@ -1863,10 +2118,17 @@ Page({
     }
     for (const msg of messages) {
       if (!msg) continue
-      if (msg.role === 'user') flushRun()
-      else if (msg.role === 'agent') { run.push(msg); lastAgentId = msg.id }
+      if (msg.role === 'user') { flushRun(); trailingUsers++ }
+      else if (msg.role === 'agent') { run.push(msg); lastAgentId = msg.id; trailingUsers = 0 }
     }
     flushRun()
+    // A turn that has started but not produced an agent message yet has NO
+    // live message: the list ends with the user message that started it (a
+    // turn begun in the terminal, or a reload that landed before the first
+    // reply). Left alone, lastAgentId named the previous turn's last reply,
+    // which then showed as 「处理中」 with a stale ticker. Queued messages sit
+    // at the very end and have started nothing, so they don't count.
+    if (trailingUsers > (Number(queuedCount) || 0)) lastAgentId = ''
 
     const tailSnippet = (str, maxChars = 120) => {
       const clean = String(str || '').replace(/\r/g, '').trim()
@@ -1885,9 +2147,33 @@ Page({
         if (b.type === 'thinking') lastThinkingIdx = i
       })
       let procCount = 0
-      const liveAll = []
+      let latestThinking = null
+      const liveTools = []
+      // The files this turn produced get a card of their own, under the reply:
+      // a collapsed process section is no place for the picture someone asked for
+      const files = []
+      const seenFiles = {}
+      const keepFile = (t) => {
+        const p = t && t.hasPreviewableFile && t.previewFilePath
+        if (!p || seenFiles[p]) return
+        // a path that was only mentioned in some output is no deliverable, and
+        // one already found missing on this page stays away
+        if (t.previewSource === 'mention' || (this._goneFiles && this._goneFiles.has(p))) return
+        const ext = extOf(p)
+        const wanted = MEDIA_EXTS.indexOf(ext) >= 0 || (t.previewSource === 'command' && DOCUMENT_TEXT_EXTS.indexOf(ext) >= 0)
+        if (!wanted) return
+        // claimed only once it is a card: a mere mention must not reserve the
+        // path ahead of the command that actually wrote it
+        seenFiles[p] = true
+        files.push({ path: p, name: p.split('/').pop(), ext: ext.toUpperCase() || 'FILE' })
+      }
+      msg.blocks.forEach((b) => {
+        keepFile(b)
+        if (b.type === 'tool-group' && Array.isArray(b.tools)) b.tools.forEach(keepFile)
+      })
       msg.blocks.forEach((b, i) => {
-        b._isProc = i !== lastTextIdx && b.type !== 'permission'
+        b._isProc = b.type !== 'text' && b.type !== 'permission'
+        b._isInterText = b.type === 'text' && i !== lastTextIdx
         b._isLatestThinking = b.type === 'thinking' && i === lastThinkingIdx
         if (b.type === 'tool-group' && Array.isArray(b.tools)) {
           const total = b.tools.length
@@ -1899,26 +2185,66 @@ Page({
           procCount++
           if (b.type === 'thinking') {
             const snippet = tailSnippet(b.text, 120)
-            if (snippet) liveAll.push({ kind: 'thinking', text: snippet })
-          } else if (b.type === 'text') {
-            const snippet = tailSnippet(b.text, 120)
-            if (snippet) liveAll.push({ kind: 'text', text: snippet })
+            if (snippet) latestThinking = { kind: 'thinking', text: snippet }
           } else if (b.type === 'tool-call') {
-            liveAll.push({ kind: 'tool', toolId: b.toolId || '', state: b.state || 'completed', name: b.name || 'Tool', summary: b.paramSummary || '' })
+            liveTools.push({ kind: 'tool', toolId: b.toolId || '', state: b.state || 'completed', name: b.name || 'Tool', summary: b.paramSummary || '' })
           } else if (b.type === 'tool-group' && Array.isArray(b.tools)) {
             b.tools.forEach((t) => {
-              liveAll.push({ kind: 'tool', toolId: t.toolId || '', state: t.state || 'completed', name: t.name || 'Tool', summary: t.paramSummary || '' })
+              liveTools.push({ kind: 'tool', toolId: t.toolId || '', state: t.state || 'completed', name: t.name || 'Tool', summary: t.paramSummary || '' })
             })
           }
         }
       })
       msg.hasProcess = procCount > 0
       msg.procCount = procCount
-      msg.liveItems = liveAll.slice(-3)
+      // Always keep the latest thinking summary on top + up to 2 latest tools below
+      msg.liveItems = [...(latestThinking ? [latestThinking] : []), ...liveTools.slice(-2)]
+      msg.files = files.slice(-MAX_FILE_CARDS)
       msg.processOpen = !!prevOpen[msg.id]
     }
     this._lastAgentId = lastAgentId
+    this._verifyFileCards(messages)
     return messages
+  },
+
+  /**
+   * A file card is a guess made from tool output — a log line can read like a
+   * file being written. Ask the computer which of the guessed files really
+   * exist: each path is asked once and remembered, and a missing one loses
+   * its card for good (_goneFiles keeps it out of the next reload too).
+   */
+  _verifyFileCards(messages) {
+    if (!this._fileKnown) this._fileKnown = new Map()
+    const unknown = []
+    for (const m of messages || []) {
+      for (const f of (m && m.files) || []) {
+        if (!this._fileKnown.has(f.path) && unknown.indexOf(f.path) < 0) unknown.push(f.path)
+      }
+    }
+    if (!unknown.length) return
+    // asked once per load: a slow link must not pile up the same question
+    for (const p of unknown) this._fileKnown.set(p, true)
+    const relay = require('../../utils/relay')
+    relay.computerFilesExist(unknown)
+      .then((res) => {
+        const files = (res && res.files) || {}
+        const gone = unknown.filter(p => files[p] === false)
+        for (const p of unknown) this._fileKnown.set(p, files[p] !== false)
+        if (!gone.length) return
+        if (!this._goneFiles) this._goneFiles = new Set()
+        for (const p of gone) this._goneFiles.add(p)
+        const patch = {}
+        ;(this.data.messages || []).forEach((m, i) => {
+          if (!m || !Array.isArray(m.files) || !m.files.some(f => gone.indexOf(f.path) >= 0)) return
+          m.files = m.files.filter(f => gone.indexOf(f.path) < 0)
+          patch[`messages[${i}].files`] = m.files
+        })
+        if (Object.keys(patch).length) this.setData(patch)
+      })
+      .catch(() => {
+        // not answered (old connector, dead link): ask again on the next load
+        for (const p of unknown) this._fileKnown.delete(p)
+      })
   },
 
   onToggleProcess(e) {

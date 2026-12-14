@@ -5,6 +5,8 @@
     "pages/chat/chat",
     "pages/setup/setup",
     "pages/share-preview/share-preview",
+    "pages/file-preview/file-preview",
+    "pages/computer-files/computer-files",
     "pages/guide/guide"
   ],
   "window": {

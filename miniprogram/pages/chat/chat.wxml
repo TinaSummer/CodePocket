@@ -1,11 +1,89 @@
-<view class="chat-page {{wallpaperClass || wallpaperCustomPath ? 'has-wallpaper' : ''}} {{wallpaperClass === 'night' ? 'dark-wallpaper' : ''}} {{cardMode ? 'card-mode' : ''}}">
+<view class="chat-page {{wallpaperClass || wallpaperCustomPath ? 'has-wallpaper' : ''}} {{wallpaperClass === 'night' ? 'dark-wallpaper' : ''}} {{cardMode ? 'card-mode' : ''}} {{wallpaperClass === 'muse' ? 'muse' : ''}}">
   <!-- Wallpaper background layer -->
   <view class="wallpaper-layer {{wallpaperClass}}"
     style="{{wallpaperCustomPath ? 'background-image:url(' + wallpaperCustomPath + ')' : ''}}">
   </view>
 
+  <!-- ── Custom navigation (navigationStyle: custom) ──
+       缪斯：居中玩偶 + 会话名 + 状态行（点玩偶弹状态面板）
+       其他壁纸：常规返回 + 标题，外观对齐系统栏 -->
+  <view class="chat-nav {{wallpaperClass === 'muse' ? 'muse' : ''}}" style="padding-top: {{statusBarHeight}}px;">
+    <view wx:if="{{wallpaperClass !== 'muse'}}" class="chat-nav-bar" style="height: {{navBarHeight}}px;">
+      <view class="chat-nav-back" hover-class="chat-nav-back-hover" bindtap="onNavBack">
+        <view class="chat-nav-back-arrow"></view>
+      </view>
+      <view class="chat-nav-title">{{sessionTitle}}</view>
+    </view>
+
+    <view wx:else class="muse-header" style="height: {{navBarHeight + 38}}px;">
+      <view class="muse-header-side">
+        <view class="muse-header-btn" hover-class="muse-header-btn-hover" bindtap="onNavBack">
+          <view class="muse-header-close"></view>
+        </view>
+      </view>
+      <view class="muse-header-center">
+        <view class="muse-mascot {{mascotState}}" bindtap="onTapMascot">
+          <image class="muse-mascot-img" src="{{mascotState === 'thinking' ? '/assets/mascot-code-think.png' : mascotState === 'off' ? '/assets/mascot-code-off.png' : '/assets/mascot-code.png'}}" mode="aspectFill" />
+          <view class="muse-mascot-ring"></view>
+          <view class="muse-mascot-dot muse-mascot-dot-{{mascotState}}"></view>
+        </view>
+        <view class="muse-header-status muse-header-status-{{mascotState}}" bindtap="onTapMascot">
+          <text class="muse-header-name">{{headerName}}</text>
+          <view class="muse-header-bolt"></view>
+          <text>{{statusText}}</text>
+        </view>
+      </view>
+      <!-- 右上角留给微信胶囊（「…」自带转发），不再放自定义按钮 -->
+      <view class="muse-header-side muse-header-side-right"></view>
+    </view>
+  </view>
+
+  <!-- ── 玩偶状态面板 ── -->
+  <view wx:if="{{wallpaperClass === 'muse' && mascotPanelOpen}}" class="muse-mask" bindtap="onCloseMascotPanel" catchtouchmove="onMaskMove">
+    <view class="muse-panel" catchtap="noop">
+      <view class="muse-panel-knob"></view>
+      <view class="muse-panel-title">会话状态</view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">连接</text>
+        <text class="muse-panel-v {{linkDown ? 'muse-panel-v-warn' : mascotState === 'off' ? 'muse-panel-v-muted' : 'muse-panel-v-ok'}}">{{linkDown || (mascotState === 'off' ? '未连接' : '已连接')}}</text>
+      </view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">模型</text>
+        <text class="muse-panel-v">{{sessionModel || providerLabel}}</text>
+      </view>
+      <view wx:if="{{sessionDir}}" class="muse-panel-row">
+        <text class="muse-panel-k">目录</text>
+        <text class="muse-panel-v muse-panel-v-dir" bindtap="onCopyDir">{{sessionDir}}</text>
+      </view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">角色</text>
+        <text class="muse-panel-v">{{personaName || '默认'}}</text>
+      </view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">权限</text>
+        <text class="muse-panel-v">{{yoloMode ? '自动放行' : '逐条确认'}}</text>
+      </view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">上下文</text>
+        <text class="muse-panel-v">{{compacting ? '压缩中 ' + compactProgress + '%' : '正常'}}</text>
+      </view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">队列</text>
+        <text class="muse-panel-v">{{queuedCount > 0 ? queuedCount + ' 条排队中' : '空闲'}}</text>
+      </view>
+      <view wx:if="{{remoteControlled}}" class="muse-panel-row">
+        <text class="muse-panel-k">终端</text>
+        <text class="muse-panel-v muse-panel-v-warn">本地操作中</text>
+      </view>
+      <view class="muse-panel-actions">
+        <view class="muse-panel-btn {{yoloMode ? 'muse-panel-btn-on' : ''}}" bindtap="onToggleYolo">{{yoloMode ? '自动放行：开' : '自动放行：关'}}</view>
+        <view class="muse-panel-btn" bindtap="onPanelSessions">会话列表</view>
+      </view>
+    </view>
+  </view>
+
   <!-- Fixed status bar (link / remote / queue) -->
-  <view wx:if="{{linkDown || remoteControlled || queuedCount > 0}}" class="fixed-status-bar">
+  <view wx:if="{{linkDown || remoteControlled || queuedCount > 0}}" class="fixed-status-bar {{wallpaperClass === 'muse' ? 'muse' : ''}}" style="top: {{navTotalHeight}}px;">
     <view wx:if="{{linkDown}}" class="status-line remote-line">
       <view class="status-dot status-dot-warning"></view>
       <text class="status-text">{{linkDown}}</text>
@@ -21,7 +99,8 @@
   </view>
 
   <scroll-view
-    class="chat-messages {{linkDown || remoteControlled || queuedCount > 0 ? 'has-status-bar' : ''}}"
+    class="chat-messages {{linkDown || remoteControlled || queuedCount > 0 ? 'has-status-bar' : ''}} {{wallpaperClass === 'muse' ? 'muse' : ''}}"
+    style="{{wallpaperClass === 'muse' ? ('padding-top:' + ((linkDown || remoteControlled || queuedCount > 0) ? statusTop : navTotalHeight) + 'px;') : ((linkDown || remoteControlled || queuedCount > 0) ? 'padding-top:' + statusTop + 'px;' : '')}}"
     scroll-y
     scroll-into-view="{{scrollToId}}"
     scroll-top="{{anchorScrollTop}}"
@@ -51,7 +130,10 @@
       <!-- ═══════════════════════════════════
            AGENT message
            ═══════════════════════════════════ -->
-      <view wx:if="{{item.role === 'agent'}}" class="msg-blocks">
+      <view wx:if="{{item.role === 'agent'}}" class="msg-agent-row">
+        <!-- Muse 风格头像：圆形 + 白描边（非缪斯模式下隐藏，不占位） -->
+        <view class="msg-avatar"><image src="/assets/logo.png" mode="aspectFill" /></view>
+        <view class="msg-blocks">
         <!-- Process toggle: always clickable; while live & collapsed shows a compact
              rolling 3-item ticker underneath so there is zero layout jump when done -->
         <view
@@ -306,6 +388,7 @@
           </view>
         </view>
       </view>
+      </view>
 
       <!-- ═══════════════════════════════════
            USER message
@@ -335,10 +418,13 @@
         <view wx:if="{{item.text || !item.attachments || item.attachments.length === 0}}" class="msg-bubble">
           <text user-select="{{true}}">{{item.text}}</text>
         </view>
-        <!-- Sent, waiting behind the answer that is running -->
-        <view wx:if="{{item.queued}}" class="msg-queued">
+        <!-- Sent, waiting behind the answer that is running. Where the agent
+             takes it, a tap delivers this one now (or, after a stop, lets the
+             waiting messages run again) -->
+        <view wx:if="{{item.queued}}" class="msg-queued {{caps.sendNow && item.queueItemId ? 'tappable' : ''}}" bindtap="onQueuedTap" data-id="{{item.queueItemId}}">
           <view class="status-dot status-dot-muted"></view>
           <text>排队中</text>
+          <text wx:if="{{caps.sendNow && item.queueItemId}}" class="msg-queued-hint">{{thinking ? '点按立即发送' : '点按继续'}}</text>
         </view>
       </view>
 
@@ -373,6 +459,10 @@
        ═══════════════════════════════════ -->
   <!-- Input area (image preview + input bar + action panel in one flex column so nothing clips) -->
   <view wx:if="{{!selecting}}" class="input-area">
+    <!-- 一键到底（Muse 同款蓝胶囊）：不在底部时出现，点了平滑滚回最新 -->
+    <view wx:if="{{showJumpBottom}}" class="jump-bottom" hover-class="jump-bottom-hover" bindtap="onTapJumpBottom">
+      <view class="jump-bottom-arrow"></view>
+    </view>
     <!-- Selected images preview strip (above input bar) -->
     <scroll-view wx:if="{{selectedImages.length > 0}}" scroll-x class="image-preview-bar">
       <view class="preview-list">
@@ -420,15 +510,26 @@
         maxlength="-1"
         cursor-spacing="20"
       />
-      <!-- Expand (+) button stays available even after typing text -->
-      <view wx:if="{{!((thinking || sending) && caps.stop)}}" class="bar-btn expand-btn {{showActionMenu ? 'active' : ''}}" bindtap="onToggleActionMenu">
+      <!-- How the next message is taken while the agent is still answering
+           (agents that offer the choice — utils/providers.js SEND_MODES) -->
+      <view wx:if="{{caps.sendNow && thinking}}" class="send-mode {{sendMode === 'startNow' ? 'now' : ''}}" bindtap="onPickSendMode">
+        <text>{{sendModeLabel}}</text>
+        <text class="send-mode-caret">▾</text>
+      </view>
+      <!-- Expand (+) button stays available even after typing text. It gives
+           way to 中止 while the agent answers — except for an agent that takes
+           a message meanwhile: attaching one is the point there -->
+      <view wx:if="{{caps.sendNow || !((thinking || sending) && caps.stop)}}" class="bar-btn expand-btn {{showActionMenu ? 'active' : ''}}" bindtap="onToggleActionMenu">
         <text>+</text>
       </view>
+
       <!-- Abort / Send button -->
       <view wx:if="{{(thinking || sending) && caps.stop}}" class="bar-btn abort-btn {{aborting ? 'loading' : ''}}" bindtap="onAbort">
         <view class="abort-icon"></view>
       </view>
-      <view wx:elif="{{inputText.length > 0 || selectedImages.length > 0 || selectedFiles.length > 0}}" class="bar-btn send-btn {{sending ? 'disabled' : ''}}" bindtap="onSend">
+      <!-- Where the agent takes the choice, sending while it answers is the
+           point: the send button stays, next to the abort one -->
+      <view wx:if="{{(inputText.length > 0 || selectedImages.length > 0 || selectedFiles.length > 0) && (caps.sendNow || !((thinking || sending) && caps.stop))}}" class="bar-btn send-btn {{sending ? 'disabled' : ''}}" bindtap="onSend">
         <view class="send-arrow"></view>
       </view>
     </view>

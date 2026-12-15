@@ -1,0 +1,225 @@
+<view class="chat-page card-mode muse">
+  <view class="wallpaper-layer muse"></view>
+
+  <!-- 玩偶头部：与 chat 页同一套结构（样式来自 @import 的 chat.wxss） -->
+  <view class="chat-nav muse" style="padding-top: {{statusBarHeight}}px;">
+    <view class="muse-header" style="height: {{navBarHeight + 38}}px;">
+      <view class="muse-header-side">
+        <view class="muse-header-btn" hover-class="muse-header-btn-hover" bindtap="onBack">
+          <view class="muse-header-close"></view>
+        </view>
+      </view>
+      <view class="muse-header-center">
+        <view class="muse-mascot {{mascotState}}" bindtap="onTapMascot">
+          <image class="muse-mascot-img" src="{{mascotState === 'thinking' ? '/assets/mascot-code-think.png' : mascotState === 'off' ? '/assets/mascot-code-off.png' : '/assets/mascot-code.png'}}" mode="aspectFill" />
+          <view class="muse-mascot-ring"></view>
+          <view class="muse-mascot-dot muse-mascot-dot-{{mascotState}}"></view>
+        </view>
+        <view class="muse-header-status muse-header-status-{{mascotState}}" bindtap="onTapMascot">
+          <text class="muse-header-name">{{headerName}}</text>
+          <view class="muse-header-bolt"></view>
+          <text>{{statusText}}</text>
+        </view>
+      </view>
+      <!-- 右上角留给微信胶囊 -->
+      <view class="muse-header-side muse-header-side-right"></view>
+    </view>
+  </view>
+
+  <!-- 玩偶状态面板（预览：假数据） -->
+  <view wx:if="{{mascotPanelOpen}}" class="muse-mask" bindtap="onCloseMascotPanel" catchtouchmove="onMaskMove">
+    <view class="muse-panel" catchtap="noop">
+      <view class="muse-panel-knob"></view>
+      <view class="muse-panel-title">会话状态</view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">连接</text>
+        <text class="muse-panel-v muse-panel-v-ok">已连接</text>
+      </view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">模型</text>
+        <text class="muse-panel-v">claude-sonnet-4</text>
+      </view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">目录</text>
+        <text class="muse-panel-v muse-panel-v-dir" bindtap="onCopyDir">~/CodePocket/miniprogram</text>
+      </view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">角色</text>
+        <text class="muse-panel-v">小码酱</text>
+      </view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">权限</text>
+        <text class="muse-panel-v">{{yoloMode ? '自动放行' : '逐条确认'}}</text>
+      </view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">上下文</text>
+        <text class="muse-panel-v">正常</text>
+      </view>
+      <view class="muse-panel-row">
+        <text class="muse-panel-k">队列</text>
+        <text class="muse-panel-v">空闲</text>
+      </view>
+      <view class="muse-panel-actions">
+        <view class="muse-panel-btn {{yoloMode ? 'muse-panel-btn-on' : ''}}" bindtap="onToggleYolo">{{yoloMode ? '自动放行：开' : '自动放行：关'}}</view>
+        <view class="muse-panel-btn" bindtap="onGoList">会话列表</view>
+      </view>
+    </view>
+  </view>
+
+  <scroll-view class="chat-messages" style="padding-top: {{navBarHeight + 38 + statusBarHeight}}px;" scroll-y enhanced show-scrollbar="{{false}}"
+    scroll-into-view="{{scrollToId}}" scroll-with-animation="{{scrollAnimated}}">
+    <view wx:for="{{messages}}" wx:key="id" id="msg-{{index}}" class="msg {{item.role}}">
+
+      <!-- ═══ AGENT ═══ -->
+      <view wx:if="{{item.role === 'agent'}}" class="msg-agent-row">
+        <view class="msg-blocks">
+
+          <view wx:if="{{item.hasProcess && item.id !== 'a1'}}" class="proc-row" bindtap="onToggleProcess" data-msg-idx="{{index}}">
+            <view class="proc-row-icon"></view>
+            <text class="proc-row-label">{{item.processOpen ? '收起中间过程' : '中间过程'}} · {{item.procCount}} 步</text>
+            <text class="tool-chevron {{item.processOpen ? 'up' : 'down'}}"></text>
+          </view>
+
+          <view wx:for="{{item.blocks}}" wx:for-item="block" wx:for-index="blockIdx" wx:key="blockIdx"
+            wx:if="{{!block._isProc || item.processOpen || block.type === 'tool-group'}}">
+
+            <view wx:if="{{block.type === 'text'}}" class="msg-text-block">
+              <view class="msg-content">
+                <view wx:for="{{block.segments}}" wx:for-item="seg" wx:key="index">
+                  <view wx:if="{{seg.type === 'code'}}" class="code-block">
+                    <view wx:if="{{seg.lang}}" class="code-header"><text class="code-lang">{{seg.lang}}</text></view>
+                    <view class="code-text"><text user-select="{{true}}">{{seg.text}}</text></view>
+                  </view>
+                  <rich-text wx:elif="{{seg.type === 'heading'}}" class="msg-heading" nodes="{{seg.text}}"></rich-text>
+                  <view wx:elif="{{seg.type === 'list-item'}}" class="msg-list-item">
+                    <text class="list-dot">•</text>
+                    <rich-text class="list-text" nodes="{{seg.text}}"></rich-text>
+                  </view>
+                  <rich-text wx:else class="msg-text" nodes="{{seg.text}}"></rich-text>
+                </view>
+              </view>
+            </view>
+
+            <view wx:elif="{{block.type === 'thinking'}}" class="thinking-block">
+              <view class="thinking-block-divider"></view>
+              <view class="thinking-block-header">
+                <view class="thinking-block-arrow"></view>
+                <text class="thinking-block-summary">思考过程 · {{block.summary}}</text>
+              </view>
+              <view class="thinking-block-divider"></view>
+            </view>
+
+            <view wx:elif="{{block.type === 'tool-group'}}" class="tool-group">
+              <view class="tool-group-header" bindtap="onToggleGroup" data-msg-idx="{{index}}" data-block-idx="{{blockIdx}}">
+                <view class="tool-group-icon"><text>{{block.tools.length}}</text></view>
+                <text class="tool-group-label">中间过程 · {{block.tools.length}} 步</text>
+                <text class="tool-chevron {{block.expanded ? 'up' : 'down'}}"></text>
+              </view>
+              <view wx:if="{{block.expanded || !item.hasProcess || item.id === 'a1'}}" class="tool-group-body">
+                <view wx:for="{{block.tools}}" wx:for-item="tool" wx:key="toolId" class="tool-group-item">
+                  <view class="tool-status-dot {{tool.state}}"></view>
+                  <text class="tool-name">{{tool.name}}</text>
+                  <text class="tool-param-summary">{{tool.paramSummary}}</text>
+                </view>
+              </view>
+            </view>
+
+            <view wx:elif="{{block.type === 'tool-call'}}" class="tool-card {{block.state}}">
+              <view class="tool-card-header">
+                <view class="tool-status-dot {{block.state}}"></view>
+                <text class="tool-name">{{block.name}}</text>
+                <text class="tool-param-summary">{{block.paramSummary}}</text>
+                <text class="tool-chevron down"></text>
+              </view>
+            </view>
+
+            <view wx:elif="{{block.type === 'permission' && !block.hidden}}" class="perm-card">
+              <view class="perm-title">{{block.kindLabel || '权限请求'}}</view>
+
+              <!-- 提问卡（AskUserQuestion） -->
+              <view wx:if="{{block.questions.length > 0}}" class="perm-questions">
+                <view wx:for="{{block.questions}}" wx:for-item="question" wx:for-index="qIdx" wx:key="qIdx" class="perm-question">
+                  <view wx:if="{{question.header}}" class="perm-question-header">{{question.header}}</view>
+                  <view class="perm-question-text">{{question.question}}</view>
+                  <view class="perm-options">
+                    <view wx:for="{{question.options}}" wx:for-item="option" wx:for-index="optIdx" wx:key="optIdx"
+                      class="perm-option {{block.selectedAnswers[qIdx] === option.label ? 'selected' : ''}}"
+                      hover-class="perm-option-hover"
+                      bindtap="onSelectOption"
+                      data-msg-idx="{{index}}" data-block-idx="{{blockIdx}}"
+                      data-question-idx="{{qIdx}}" data-option-label="{{option.label}}">
+                      <view class="perm-radio {{block.selectedAnswers[qIdx] === option.label ? 'checked' : ''}}">
+                        <view wx:if="{{block.selectedAnswers[qIdx] === option.label}}" class="perm-radio-dot"></view>
+                      </view>
+                      <view class="perm-option-content">
+                        <text class="perm-option-label">{{option.label}}</text>
+                        <text wx:if="{{option.description}}" class="perm-option-desc">{{option.description}}</text>
+                      </view>
+                    </view>
+                  </view>
+                </view>
+                <view class="perm-actions">
+                  <view class="perm-btn perm-btn-allow" hover-class="perm-btn-hover" bindtap="onSubmitAnswers"
+                    data-msg-idx="{{index}}" data-block-idx="{{blockIdx}}" data-request-id="{{block.requestId}}">
+                    <text>提交</text>
+                  </view>
+                </view>
+              </view>
+
+              <!-- 审批卡（允许 / 拒绝） -->
+              <view wx:else>
+                <view wx:if="{{block.input}}" class="perm-detail"><text>{{block.input}}</text></view>
+                <view class="perm-actions">
+                  <view class="perm-btn perm-btn-deny" hover-class="perm-btn-hover" bindtap="onDeny"
+                    data-msg-idx="{{index}}" data-block-idx="{{blockIdx}}" data-request-id="{{block.requestId}}">
+                    <text>拒绝</text>
+                  </view>
+                  <view class="perm-btn perm-btn-allow" hover-class="perm-btn-hover" bindtap="onApprove"
+                    data-msg-idx="{{index}}" data-block-idx="{{blockIdx}}" data-request-id="{{block.requestId}}">
+                    <text>允许</text>
+                  </view>
+                </view>
+              </view>
+            </view>
+
+          </view>
+
+          <view wx:if="{{item.files && item.files.length > 0}}" class="msg-files">
+            <view wx:for="{{item.files}}" wx:for-item="f" wx:key="path" class="msg-file msg-file-agent" hover-class="msg-file-agent-hover"
+              bindtap="onPreviewFile" data-file-path="{{f.path}}">
+              <text class="msg-file-ext">{{f.ext}}</text>
+              <view class="msg-file-meta"><text class="msg-file-name">{{f.name}}</text></view>
+            </view>
+          </view>
+        </view>
+      </view>
+
+      <!-- ═══ USER ═══ -->
+      <view wx:else class="msg-bubble-wrapper">
+        <view class="msg-bubble"><text user-select="{{true}}">{{item.text}}</text></view>
+      </view>
+
+    </view>
+
+    <view wx:if="{{thinking}}" class="msg agent">
+      <view class="proc-row live">
+        <view class="proc-row-icon live"></view>
+        <text class="proc-row-label">处理中...</text>
+      </view>
+    </view>
+
+    <view id="mp-bottom" style="height: 220rpx;"></view>
+  </scroll-view>
+
+  <view class="input-area">
+    <view class="input-bar">
+      <view class="yolo-btn {{yoloMode ? 'active' : ''}}" bindtap="onToggleYolo"><text class="yolo-label">Y</text></view>
+      <textarea class="input-field" placeholder="输入消息..." placeholder-style="color:#999"
+        value="{{inputText}}" bindinput="onInput" bindconfirm="onSend" confirm-type="send"
+        auto-height maxlength="-1" cursor-spacing="20" />
+      <view wx:if="{{thinking}}" class="bar-btn abort-btn" bindtap="onAbort"><view class="abort-icon"></view></view>
+      <view wx:if="{{!thinking}}" class="bar-btn expand-btn" bindtap="onExpandTap"><text>+</text></view>
+      <view wx:if="{{!thinking && inputText.length > 0}}" class="bar-btn send-btn" bindtap="onSend"><view class="send-arrow"></view></view>
+    </view>
+  </view>
+</view>

@@ -1,4 +1,4 @@
-<view class="session-page">
+<view class="session-page {{wallpaperClass === 'muse' ? 'muse' : ''}}">
   <!-- Relay rate-limited this client: the terminal may well be running -->
   <view wx:if="{{rateLimited}}" class="session-empty">
     <view class="session-empty-icon">
@@ -31,8 +31,9 @@
     </view>
     <text class="session-empty-title">终端未连接</text>
     <text class="session-empty-hint">请在终端运行以下命令：</text>
-    <text class="session-empty-cmd" bindtap="onCopyCmd">npx @tina_summer/codepocket</text>
+    <text class="session-empty-cmd" bindtap="onCopyCmd">codepocket start</text>
     <text class="session-empty-hint" style="margin-top:16rpx">启动后会自动显示会话</text>
+    <text class="session-empty-hint" style="margin-top:8rpx;color:#0064d4;" bindtap="onGoSetup">第一次用？看配对教程 →</text>
     <view class="session-empty-retry" bindtap="onRetryHub">重试</view>
   </view>
 
@@ -68,8 +69,31 @@
     </view>
   </scroll-view>
 
+  <!--缪斯列表：白底分组卡 + 发丝分割线。同一份数据按「进行中 / 最近」各渲一遍，
+      行本体抽成 template，两种布局共用，避免两份 markup 漂移-->
+  <block wx:if="{{wallpaperClass === 'muse'}}">
+    <block wx:if="{{sessions.length > 0 && !loading && !hubOffline && !rateLimited && !connectFailed}}">
+      <!--编辑态不分「进行中 / 最近」，一张卡装全部-->
+      <text wx:if="{{editing}}" class="section-label">全部会话 · 已选 {{selectedIds.length}} 项</text>
+      <text wx:elif="{{hasActive}}" class="section-label">进行中</text>
+      <view wx:if="{{editing || hasActive}}" class="session-group">
+        <block wx:for="{{sessions}}" wx:key="id">
+          <template wx:if="{{editing || (item.active && (!providerFilter || item.provider === providerFilter))}}" is="session-row" data="{{item, editing}}" />
+        </block>
+      </view>
+      <block wx:if="{{!editing}}">
+        <text class="section-label">{{hasActive ? '最近' : '全部会话'}}</text>
+        <view class="session-group">
+          <block wx:for="{{sessions}}" wx:key="id">
+            <template wx:if="{{!item.active && (!providerFilter || item.provider === providerFilter)}}" is="session-row" data="{{item, editing}}" />
+          </block>
+        </view>
+      </block>
+    </block>
+  </block>
+
   <view wx:for="{{sessions}}" wx:key="id"
-    wx:if="{{!providerFilter || item.provider === providerFilter}}"
+    wx:if="{{wallpaperClass !== 'muse' && (!providerFilter || item.provider === providerFilter)}}"
     class="session-card {{editing ? 'editable' : ''}} {{item._selected ? 'selected' : ''}}"
     bindtap="{{editing ? 'onToggleSelect' : 'openSession'}}"
     bindlongpress="onLongPress"
@@ -89,7 +113,7 @@
         <text class="action-resume">▶</text>
       </view>
     </view>
-    <text class="session-meta">{{item.agent || 'claude'}} · {{item.path || ''}}</text>
+    <text class="session-meta">{{item.path || ''}}</text>
     <text wx:if="{{item.summary}}" class="session-summary">{{item.summary}}</text>
     <view class="session-badges">
       <text class="badge {{item.badgeClass || 'badge-agent'}}">{{item.agent || 'Claude'}}</text>
@@ -97,9 +121,39 @@
     </view>
   </view>
 
+  <!--会话行（缪斯布局用）：带时间 + 箭头，缩进与状态点对齐-->
+  <template name="session-row">
+    <view class="session-card {{editing ? 'editable' : ''}} {{item._selected ? 'selected' : ''}}"
+      bindtap="{{editing ? 'onToggleSelect' : 'openSession'}}"
+      bindlongpress="onLongPress"
+      data-id="{{item.id}}" data-active="{{item.active}}">
+      <view class="session-card-header">
+        <view wx:if="{{editing}}" class="session-checkbox {{item._selected ? 'checked' : ''}}">
+          <view wx:if="{{item._selected}}" class="checkbox-dot"></view>
+        </view>
+        <view class="session-status-dot {{item.active ? 'active' : (item.idle ? 'idle' : 'stopped')}}"></view>
+        <text class="session-name">{{item.name || item.id}}</text>
+        <text wx:if="{{item.timeStr && !editing}}" class="session-time">{{item.timeStr}}</text>
+        <view wx:if="{{!editing && item.active && item.canStop !== false}}" class="session-action" catchtap="onAbortSession" data-id="{{item.id}}">
+          <text class="action-stop">■</text>
+        </view>
+        <view wx:elif="{{!editing && !item.active && item.canResume !== false}}" class="session-action" catchtap="onResumeSession" data-id="{{item.id}}" data-name="{{item.name}}">
+          <text class="action-resume">▶</text>
+        </view>
+        <text wx:else class="session-chevron">›</text>
+      </view>
+      <text wx:if="{{item.path}}" class="session-meta">{{item.path}}</text>
+      <text wx:if="{{item.summary}}" class="session-summary">{{item.summary}}</text>
+      <view class="session-badges">
+        <text class="badge {{item.badgeClass || 'badge-agent'}}">{{item.agent || 'Claude'}}</text>
+        <text wx:if="{{item.pendingCount > 0}}" class="badge badge-pending">{{item.pendingCount}} 待审批</text>
+      </view>
+    </view>
+  </template>
+
   <!-- New session FAB -->
   <view wx:if="{{!editing}}" class="session-fab" bindtap="onNewSession">
-    <text class="session-fab-text">+</text>
+    <text class="session-fab-text">＋ 新建会话</text>
   </view>
 
   <!-- New session dialog with directory browser -->

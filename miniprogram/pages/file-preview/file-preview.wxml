@@ -7,7 +7,33 @@
 
   <block wx:else>
     <scroll-view class="fp-scroll" scroll-y enhanced show-scrollbar="{{false}}">
-      <text class="fp-text" user-select="{{true}}">{{text}}</text>
+      <!-- Markdown：按对话页同一套结构渲染（标题 / 列表 / 表格 / 代码块 / 段落） -->
+      <view wx:if="{{isMd}}" class="fp-card fp-md">
+        <view wx:for="{{segments}}" wx:key="index" wx:for-index="segIdx">
+          <view wx:if="{{seg.type === 'code'}}" class="fp-code">
+            <view class="fp-code-head">
+              <text class="fp-code-lang">{{seg.lang || 'code'}}</text>
+              <text class="fp-code-copy" catchtap="onCopyCode" data-idx="{{segIdx}}">复制</text>
+            </view>
+            <view class="fp-code-text">
+              <text user-select="{{true}}">{{seg.text}}</text>
+            </view>
+          </view>
+          <rich-text wx:elif="{{seg.type === 'heading'}}" class="fp-heading" nodes="{{seg.text}}" user-select="{{true}}"></rich-text>
+          <rich-text wx:elif="{{seg.type === 'table'}}" class="fp-table" nodes="{{seg.html}}" user-select="{{true}}"></rich-text>
+          <view wx:elif="{{seg.type === 'list-item'}}" class="fp-list-item">
+            <text class="fp-list-dot">•</text>
+            <rich-text class="fp-list-text" nodes="{{seg.text}}" user-select="{{true}}"></rich-text>
+          </view>
+          <rich-text wx:else class="fp-p" nodes="{{seg.text}}" user-select="{{true}}"></rich-text>
+        </view>
+      </view>
+
+      <!-- 其他文本：等宽原样，同一张卡 -->
+      <view wx:else class="fp-card">
+        <text class="fp-text" user-select="{{true}}">{{text}}</text>
+      </view>
+
       <view wx:if="{{note}}" class="fp-note">
         <text>{{note}}</text>
       </view>

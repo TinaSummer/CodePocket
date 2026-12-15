@@ -590,13 +590,18 @@ async function readFile(sessionIdStr, requested) {
   // Shaped like a ref but not one: never a file on disk, whatever the session's folder holds
   if (typeof requested === 'string' && requested.startsWith('deva-media:')) throw refuse(400, '不是有效的附件引用')
   let file = requested
+  let dir = null
   const expanded = typeof file === 'string' ? file.replace(/^~(?=$|[\\/])/, os.homedir()) : ''
   if (expanded && !path.isAbsolute(expanded)) {
-    const dir = sessionDirectory(sessionIdStr)
+    dir = sessionDirectory(sessionIdStr)
     if (!dir) throw refuse(400, '相对路径需要该会话的工作目录')
     file = path.resolve(dir, file)
+  } else if (expanded) {
+    dir = sessionDirectory(sessionIdStr)
   }
-  return computerFiles.read(file)
+  // The session's own folder is previewable even where it is hidden
+  // 预览走 previewRead：agent 写到 ~/.xxx、~/Library 的文件也要能看，home 外仍拒
+  return computerFiles.previewRead(file)
 }
 
 module.exports = {

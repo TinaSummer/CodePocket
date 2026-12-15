@@ -42,8 +42,21 @@ if ! command -v npm &>/dev/null; then
   log_error "未找到 npm"
   exit 1
 fi
+# 发布 token（可选）: 存在 .publish-cache/npm-token 时注入 NODE_AUTH_TOKEN，
+# 用 Granular Access Token 绕过 2FA，便于非交互发版（CI / 远程）。
+# 该目录已 gitignore，token 不会进仓库；没这个文件则走 npm login 的凭据 + 交互式 OTP。
+TOKEN_FILE="$ROOT/.publish-cache/npm-token"
+if [[ -f "$TOKEN_FILE" ]]; then
+  export NODE_AUTH_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
+  # 让 npm 在 registry 上使用该 token：用独立的 userconfig 引用环境变量，不改用户全局 ~/.npmrc
+  NPMRC="$ROOT/.publish-cache/npmrc"
+  printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\nregistry=https://registry.npmjs.org/\n' > "$NPMRC"
+  chmod 600 "$NPMRC"
+  export NPM_CONFIG_USERCONFIG="$NPMRC"
+  log_info "使用 .publish-cache/npm-token 作为发布凭据"
+fi
 if ! npm whoami &>/dev/null; then
-  log_error "未登录 npm，请先 npm login"
+  log_error "未登录 npm，请先 npm login（或配置 .publish-cache/npm-token）"
   exit 1
 fi
 

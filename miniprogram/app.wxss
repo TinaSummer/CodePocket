@@ -6,7 +6,7 @@
 page {
   /* Background layers */
   --bg-base:     #ffffff;
-  --bg-1:        #f9fafb;
+  --bg-1:        #f5f7fb;
   --bg-2:        #f2f3f5;
   --bg-3:        #e5e6eb;
   --bg-4:        #c9cdd4;
@@ -14,16 +14,16 @@ page {
   --bg-active:   #e5e6eb;
 
   /* Text */
-  --text-1:      #1d2129;
+  --text-1:      #172033;
   --text-2:      #4e5969;
-  --text-3:      #86909c;
+  --text-3:      #5d6a7e;
   --text-4:      #c9cdd4;
 
   /* Brand / Accent — AionUi purple gradient */
   --brand-start: #667eea;
   --brand-end:   #764ba2;
-  --primary:     #165dff;
-  --primary-bg:  rgba(22, 93, 255, 0.08);
+  --primary:     #4338ca;
+  --primary-bg:  #eef0ff;
 
   /* Semantic */
   --success:     #00b42a;
@@ -34,11 +34,11 @@ page {
   --danger-bg:   rgba(245, 63, 63, 0.08);
 
   /* Borders */
-  --border-1:    #e5e6eb;
+  --border-1:    #e2e8f0;
   --border-2:    #f2f3f5;
 
   /* Message */
-  --msg-user-bg: #e9efff;
+  --msg-user-bg: #eef0ff;
   --msg-user-text: #1d2129;
   --msg-agent-bg: #f2f3f5;
   --msg-agent-text: #1d2129;
@@ -840,4 +840,14 @@ page {
 .send-btn.disabled .send-arrow {
   border-color: #fff;
   opacity: 0.6;
+}
+
+/* Shared masthead and quiet blue-gray canvas for the two tab pages. */
+.glass-page-title {
+  display: block;
+  padding: 24rpx 4rpx 20rpx;
+  font-size: 54rpx;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--text-1);
 }

@@ -33,8 +33,8 @@
       <text class="section-title">安装 CC-Switch（可选）</text>
     </view>
     <text class="guide-hint">CC-Switch 是管理 Claude Code 多 API 密钥/中转服务商切换工具。</text>
-    <text class="guide-hint" style="color:#667eea;" bindtap="onCopyCcSwitch">官方仓库：github.com/farion1231/cc-switch（点击复制链接）</text>
-    <text class="guide-hint" style="color:#667eea;" bindtap="onCopyCcSwitchDl">下载地址：github.com/farion1231/cc-switch/releases/latest（点击复制链接）</text>
+    <text class="guide-hint" style="color:#0064d4;" bindtap="onCopyCcSwitch">官方仓库：github.com/farion1231/cc-switch（点击复制链接）</text>
+    <text class="guide-hint" style="color:#0064d4;" bindtap="onCopyCcSwitchDl">下载地址：github.com/farion1231/cc-switch/releases/latest（点击复制链接）</text>
 
     <view class="download-table">
       <view class="table-header">

@@ -1,0 +1,54 @@
+.glass-tabs {
+  position: fixed;
+  z-index: 9;
+  bottom: calc(16rpx + env(safe-area-inset-bottom));
+  left: 54rpx;
+  right: 54rpx;
+  display: flex;
+  padding: 8rpx;
+  border: 1rpx solid #fff;
+  border-radius: 999rpx;
+  background: rgba(246, 248, 255, 0.94);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 12rpx 36rpx rgba(33, 38, 89, 0.14);
+}
+
+.glass-tab {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 76rpx;
+  gap: 2rpx;
+  border-radius: 999rpx;
+  color: #5d6a7e;
+  font-size: 22rpx;
+}
+
+.glass-tab.selected {
+  background: #fff;
+  color: #4338ca;
+  font-weight: 600;
+  box-shadow: 0 3rpx 12rpx rgba(33, 38, 89, 0.1);
+}
+
+.tab-icon {
+  width: 34rpx;
+  height: 34rpx;
+}
+
+/* ── 缪斯：底色暖白玻璃、选中黑胶囊白图标、未选深灰 ── */
+.glass-tabs.muse {
+  border-color: rgba(255, 255, 255, 0.9);
+  background: rgba(251, 251, 251, 0.94);
+  box-shadow: 0 12rpx 36rpx rgba(0, 0, 0, 0.10);
+}
+.glass-tabs.muse .glass-tab { color: #8a8a8e; }
+.glass-tabs.muse .glass-tab.selected {
+  background: #111112;
+  color: #ffffff;
+  font-weight: 500;
+  box-shadow: none;
+}

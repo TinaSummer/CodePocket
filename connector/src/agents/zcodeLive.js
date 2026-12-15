@@ -12,7 +12,11 @@
  *   6. send: zcode-agent.sendConversationCommandV4 (envelope with type sendText)
  *      — the same call with type "stop" ends the answer that is running
  *        (read off ZCode 4.x's own client; its client may name the execution
- *        to stop, and sends {} when it has none)
+ *        to stop, and sends {} when it has none); with type "sendQueuedNow"
+ *        delivers one waiting message, and with "setAutoDrain" resumes a queue
+ *        that a stop put on hold (both read off ZCode's own client as well;
+ *        both name the session's current revision in the envelope — see
+ *        queueCommand)
  *   7. attachments: zcode-agent.attachmentBeginV4 → attachmentChunkV4 × N →
  *      attachmentCommitV4 hands back a `ref`; sendText's payload.attachments
  *      lists {ref, fileName, mime, bytes} (read off ZCode 4.2.0's own remote client)
@@ -46,7 +50,19 @@ const LIVE_CAPS = {
   send: true, stop: true, resume: true, approve: false, question: false,
   attachments: true, permissionMode: false, queue: false, compact: false,
   share: true, spawn: false,
+  // A message sent while the session answers chooses how it is taken (queue /
+  // startNow / guide), and the queue can be acted on from the phone
+  sendNow: true,
 }
+
+// How the desktop takes a message that arrives while an answer is running — ZCode's own
+// follow-up choices: it waits for the answer (queue), cuts the answer short and goes
+// now (startNow), or steers the answer (guide). Unset leaves it to the desktop, which
+// queues what a remote client sends.
+const DELIVERIES = ['queue', 'startNow', 'guide']
+
+// What the desktop answers when it took a command; anything else says why not.
+const TAKEN = ['accepted', 'duplicate', 'noop']
 
 // Attachment upload, the way ZCode's own remote client does it (protocol
 // limits: attachmentMaxBytes, chunks sized to stay inside a 1 MiB frame).
@@ -183,6 +199,11 @@ class ZcodeRelayClient {
     this.taskViewEpoch = null
     this.taskViewSeq = 0
     this.conversationListenerId = null  // EventListen id for onDynamicConversationFrame
+    // What the conversation stream last said about each session (raw id):
+    // { revision, at }. A command on the queue has to name that revision
+    // (see queueCommand). Kept apart from the overlay, which is dropped
+    // when a turn ends — this is not.
+    this.conversations = new Map()
     // Streaming overlay: live turn content from ws2 row deltas, keyed by raw
     // sessionId. The desktop store commits parts only when complete — this
     // buffer is what makes replies appear token-by-token on the phone.
@@ -207,6 +228,8 @@ class ZcodeRelayClient {
       const sid = topic.slice('conversation/'.length)
       const payload = wire.frame && wire.frame.payload
       if (!payload) return
+      // A subscription opens with the whole state of the session
+      if (payload.kind === 'snapshot' && payload.snapshot) this._noteRevision(sid, payload.snapshot.revision)
       let buf = this.streamBuffers.get(sid)
       if (!buf) {
         buf = { rows: new Map(), order: [], lastAt: 0, terminalAt: 0 }
@@ -232,6 +255,8 @@ class ZcodeRelayClient {
             row.text += op.append
           }
         } else if (op.op === 'state.updated') {
+          // ZCode states the new revision with every change of its state
+          if (op.patch) this._noteRevision(sid, op.patch.revision)
           const status = op.patch && op.patch.status
           if (status && status !== 'running') buf.terminalAt = Date.now()
         }
@@ -259,6 +284,18 @@ class ZcodeRelayClient {
     }
     if (!blocks.length) return null
     return { id: 'zcode-live-' + buf.lastAt, blocks, updatedAt: buf.lastAt }
+  }
+
+  /** Remember the session's revision as the stream just stated it (anything but a count from zero up is not one). */
+  _noteRevision(sid, revision) {
+    if (!Number.isInteger(revision) || revision < 0) return
+    this.conversations.set(sid, { revision, at: Date.now() })
+  }
+
+  /** The session's revision as last heard on the stream, or undefined — never a guess. */
+  revisionOf(sessionIdRaw) {
+    const seen = this.conversations.get(String(sessionIdRaw).replace(/^zcode:/, ''))
+    return seen ? seen.revision : undefined
   }
 
   sendWire(obj) {
@@ -533,11 +570,11 @@ class ZcodeRelayClient {
    * that (verified: a session the bridge is not bound to answers
    * proto.sessionNotFound).
    */
-  async sendTo(sessionIdRaw, text, attachments) {
+  async sendTo(sessionIdRaw, text, attachments, options) {
     await this.ensureWorkspace(sessionIdRaw)
     let r
     try {
-      r = await this.sendMessage(sessionIdRaw, text, attachments)
+      r = await this.sendMessage(sessionIdRaw, text, attachments, options)
     } catch (e) {
       // a session this bridge cannot see is the same situation as sessionNotFound
       if (!LINEAGE_FAULT.test(String(e && e.message || e))) throw e
@@ -546,7 +583,7 @@ class ZcodeRelayClient {
     if (r && r.status === 'rejected' && NEEDS_BIND.test(String(r.reasonCode || ''))) {
       await this.bindTask(sessionIdRaw)
       try {
-        return await this.sendMessage(sessionIdRaw, text, attachments)
+        return await this.sendMessage(sessionIdRaw, text, attachments, options)
       } catch (e) {
         throw lineageHint(sessionIdRaw, e)
       }
@@ -554,8 +591,13 @@ class ZcodeRelayClient {
     return r
   }
 
-  /** One conversation command, in the envelope the desktop expects: the clientId of the handshake, through the session's own workspace. */
-  async sendCommand(sessionIdRaw, type, payload) {
+  /**
+   * One conversation command, in the envelope the desktop expects: the
+   * clientId of the handshake, through the session's own workspace. What
+   * belongs to the envelope itself rather than the payload (the revision a
+   * command on the queue compares with) goes in `extra`.
+   */
+  async sendCommand(sessionIdRaw, type, payload, extra) {
     if (!this.bridge) throw new Error('ZCode 中继未连接')
     const sessionId = String(sessionIdRaw).replace(/^zcode:/, '')
     const envelope = {
@@ -565,6 +607,7 @@ class ZcodeRelayClient {
       type,
       payload,
       issuedAt: Date.now(),
+      ...extra,
     }
     return this.call('zcode-agent', 'sendConversationCommandV4', {
       workspacePath: this.workspacePathFor(sessionId),
@@ -572,10 +615,21 @@ class ZcodeRelayClient {
     })
   }
 
-  async sendMessage(sessionIdRaw, text, attachments) {
+  async sendMessage(sessionIdRaw, text, attachments, options = {}) {
     const payload = { text, mode: 'yolo', planEnabled: false, genUiContext: [] }
     // attachments = [{ref, fileName, mime, bytes}] staged by uploadAttachment()
     if (attachments && attachments.length) payload.attachments = attachments
+    // How to take it while an answer is running — ZCode's own three
+    if (DELIVERIES.indexOf(options.delivery) >= 0) payload.requestedDelivery = options.delivery
+    // Messages waiting in the session, behind the answer or put on hold by a
+    // stop: before one more goes in, the desktop asks its own user what to do
+    // with those (清空队列 / 发送消息) and sends the answer along with their
+    // ids. Here they are kept. ZCode looks at this only while the queue is on
+    // hold, and ignores it the rest of the time.
+    if (Array.isArray(options.heldQueueItemIds) && options.heldQueueItemIds.length) {
+      payload.heldQueueDisposition = 'keepQueueAndSend'
+      payload.expectedHeldQueueItemIds = options.heldQueueItemIds
+    }
     const r = await this.sendCommand(sessionIdRaw, 'sendText', payload)
     // Accepted → notify immediately, so the phone shows it without waiting for
     // the first conversation event: from the store, or — queued behind an
@@ -585,16 +639,16 @@ class ZcodeRelayClient {
   }
 
   /**
-   * Stop the answer that is running: the conversation command ZCode's own
-   * client sends for it (envelope type "stop"; the id of the execution to stop
-   * is optional — its client sends {} when it has none). What happens to a
-   * message waiting behind that answer is ZCode's decision; the store tells.
+   * A command about the session that the desktop may turn down for more than
+   * its shape (stop, sendQueuedNow): on the session's bridge — bound first
+   * when the desktop needs that, as a message is — and with the folder hint a
+   * message gets when the desktop will not take it through this one.
    */
-  async stopTo(sessionIdRaw) {
+  async commandTo(sessionIdRaw, type, payload, extra) {
     await this.ensureWorkspace(sessionIdRaw)
     let r
     try {
-      r = await this.sendCommand(sessionIdRaw, 'stop', {})
+      r = await this.sendCommand(sessionIdRaw, type, payload, extra)
     } catch (e) {
       // a session this bridge cannot see is the same situation as sessionNotFound
       if (!LINEAGE_FAULT.test(String(e && e.message || e))) throw lineageHint(sessionIdRaw, e)
@@ -603,12 +657,41 @@ class ZcodeRelayClient {
     if (r && r.status === 'rejected' && NEEDS_BIND.test(String(r.reasonCode || ''))) {
       await this.bindTask(sessionIdRaw)
       try {
-        r = await this.sendCommand(sessionIdRaw, 'stop', {})
+        r = await this.sendCommand(sessionIdRaw, type, payload, extra)
       } catch (e) {
         throw lineageHint(sessionIdRaw, e)
       }
     }
     return r
+  }
+
+  /**
+   * Stop the answer that is running: the conversation command ZCode's own
+   * client sends for it (envelope type "stop"; the id of the execution to stop
+   * is optional — its client sends {} when it has none). ZCode's own words on
+   * what it does: 仅停止当前这一轮生成，队列中的后续消息会保留，需手动继续。
+   */
+  async stopTo(sessionIdRaw) {
+    return this.commandTo(sessionIdRaw, 'stop', {})
+  }
+
+  /**
+   * Deliver one waiting message now (the phone's 立即发送 on a queued bubble):
+   * the conversation command ZCode has for it — its own client marks it as an
+   * interrupt, because it cuts the answer that is running short and starts
+   * with that message.
+   */
+  async sendQueuedNowTo(sessionIdRaw, queueItemId, baseRevision) {
+    return this.commandTo(sessionIdRaw, 'sendQueuedNow', { queueItemId }, { baseRevision })
+  }
+
+  /**
+   * Let a queue that a stop put on hold run again (the phone's 继续排队中的消息):
+   * ZCode's own words on a stop — 仅停止当前这一轮生成，队列中的后续消息会保留，
+   * 需手动继续 — and the command its client sends to continue.
+   */
+  async resumeQueueTo(sessionIdRaw, baseRevision) {
+    return this.commandTo(sessionIdRaw, 'setAutoDrain', { autoDrain: true }, { baseRevision })
   }
 
   /**
@@ -879,36 +962,90 @@ function attachmentsFor(sessionId, list) {
   return out
 }
 
+// ZCode's own reasons for turning a message or a command down (the reason
+// codes of its runtime), in words for the phone. `{what}` names the command.
+const REASONS = {
+  'proto.staleRevision': 'ZCode 那边的会话状态刚变了，没有接收{what}，请再试一次',
+  'proto.staleLogEpoch': 'ZCode 那边的会话状态刚变了，没有接收{what}，请再试一次',
+  'guard.heldQueueConfirmationStale': '排队中的消息刚变了，没有接收{what}，请再试一次',
+  'heldQueueDispositionRequired': 'ZCode 里有停下来等待处理的排队消息，没有接收{what}：请先在 ZCode 桌面端处理它们',
+  'sendQueuedNowRequiresRunning': 'ZCode 现在没有在回答，没有接收{what}：排队中的消息可以直接继续',
+  'guard.queuePromotionBusy': 'ZCode 正在处理另一条排队中的消息，没有接收{what}，请稍后再试',
+  'guard.queueItemReserved': '这条排队中的消息正在被处理，请稍后再试',
+  'guard.queueItemEditLocked': '这条排队中的消息正在 ZCode 里被编辑，请稍后再试',
+}
+
+/** Did the desktop turn the command down — for this reason, when one is named? */
+const turnedDown = (r, reason) => !!(
+  r && typeof r.status === 'string' && TAKEN.indexOf(r.status) < 0 && (reason === undefined || r.reasonCode === reason)
+)
+
 /** Why the desktop would not take a command, in words the phone can act on. */
 function refusalReason(sessionId, r, what = '这条消息') {
   const code = String((r && r.reasonCode) || '')
   const e = LINEAGE_FAULT.test(code)
     ? lineageHint(sessionId, new Error(code))
-    : new Error(/sessionNotFound|notResident/i.test(code)
-      ? `ZCode 桌面端里找不到这个会话，没有接收${what}：可能已被删除，或 ZCode 没有打开它所在的项目`
-      : `ZCode 没有接收${what}（${code || '未说明原因'}）`)
+    : new Error(REASONS[code]
+      ? REASONS[code].replace('{what}', what)
+      : /sessionNotFound|notResident/i.test(code)
+        ? `ZCode 桌面端里找不到这个会话，没有接收${what}：可能已被删除，或 ZCode 没有打开它所在的项目`
+        : `ZCode 没有接收${what}（${code || '未说明原因'}）`)
   // Not 503: relay.js answers that with a resend, and the desktop has just said no
   e.status = 409
   return e
 }
 
-async function sendMessage(sessionId, text, attachments) {
-  const staged = attachmentsFor(sessionId, attachments)   // async on purpose: a bad attachment rejects, it never throws
-  // The client sends on a bridge for the session's workspace and binds the
-  // session only when the desktop asks for it; unconditional binding
-  // destabilizes freshly-created runtimes.
-  const attempt = () => getClient().then(c => c.sendTo(sessionId, text, staged))
-  let r
+/**
+ * One command on the link. A link that dropped gets one fresh link and one
+ * more try. The desktop's answer comes back as it is.
+ */
+async function onLink(run) {
+  const attempt = () => getClient().then(c => run(c))
   try {
-    r = await attempt()
+    return await attempt()
   } catch (e) {
     // a wedged or dropped link is the one failure worth a second try
     if (!LINK_FAILURE.test(String(e && e.message || e))) throw e
     resetClient()
-    r = await attempt()
+    return attempt()
   }
-  // Refused: an error that says why — the phone used to take it as sent, and lost it
-  if (r && r.status === 'rejected') throw refusalReason(sessionId, r)
+}
+
+/** The same, with a desktop that turns the command down coming back as an error that says why (`what` names the command in it). */
+async function viaLink(sessionId, what, run) {
+  const r = await onLink(run)
+  if (turnedDown(r)) throw refusalReason(sessionId, r, what)
+  return r
+}
+
+async function sendMessage(sessionId, text, attachments, delivery) {
+  const staged = attachmentsFor(sessionId, attachments)   // async on purpose: a bad attachment rejects, it never throws
+  // The client sends on a bridge for the session's workspace and binds the
+  // session only when the desktop asks for it; unconditional binding
+  // destabilizes freshly-created runtimes.
+  const asked = DELIVERIES.indexOf(delivery) >= 0 ? delivery : ''
+  // The ways to take a message are ZCode's follow-up choices, and mean
+  // something only while an answer is running: sent then, a message waits for
+  // it (queue), cuts it short and goes now (startNow), or steers it (guide).
+  // While nothing runs, each of them is an ordinary send.
+  const answering = zcodeStore.answeringSessions().has(String(sessionId).replace(/^zcode:/, ''))
+  const how = answering ? asked : ''
+  if (how === 'guide' && staged.length) {
+    // ZCode steers with text alone: asked to steer with a file, its own client
+    // sends the file to the queue instead. Said here, before anything is sent.
+    const e = new Error('引导当前任务不能带图片或文件：请去掉附件，或改用「加入队列」')
+    e.status = 400
+    throw e
+  }
+  const what = how === 'startNow' ? '这条消息（立即发送）' : how === 'guide' ? '这条消息（引导当前任务）' : '这条消息'
+  const once = () => onLink(c => c.sendTo(sessionId, text, staged, { delivery: how, heldQueueItemIds: zcodeStore.queuedIds(sessionId) }))
+  let r = await once()
+  // What is waiting goes with the message (ZcodeRelayClient.sendMessage). ZCode
+  // compares it with its own queue, and answers guard.heldQueueConfirmationStale
+  // when the two differ: its queue has just changed, and the message goes once
+  // more, as the queue is now.
+  if (turnedDown(r, 'guard.heldQueueConfirmationStale')) r = await once()
+  if (turnedDown(r)) throw refusalReason(sessionId, r, what)
   // an accepted message owns its uploads; a refused one leaves them for the retry
   if (r && r.status === 'accepted') {
     for (const a of Array.isArray(attachments) ? attachments : []) uploads.delete(String(a.path).slice(UPLOAD_PATH_PREFIX.length))
@@ -917,18 +1054,44 @@ async function sendMessage(sessionId, text, attachments) {
 }
 
 /** The phone's 中止: stop the answer a session is running now (see ZcodeRelayClient.stopTo). */
-async function stopSession(sessionId) {
-  const attempt = () => getClient().then(c => c.stopTo(sessionId))
-  let r
-  try {
-    r = await attempt()
-  } catch (e) {
-    if (!LINK_FAILURE.test(String(e && e.message || e))) throw e
-    resetClient()
-    r = await attempt()
-  }
-  if (r && r.status === 'rejected') throw refusalReason(sessionId, r, '停止请求')
+function stopSession(sessionId) {
+  return viaLink(sessionId, '停止请求', c => c.stopTo(sessionId))
+}
+
+/**
+ * A command on the session's queue (sendQueuedNow, setAutoDrain). ZCode takes
+ * one only when the envelope's baseRevision is the revision of the session's
+ * state at that moment — the compare-and-swap of its own client, which reads
+ * the revision off the conversation stream. So does this: the revision last
+ * heard on the stream is named first. A stale or unknown one is turned down
+ * with nothing done, and with the current revision in the answer, which the
+ * command then names once more.
+ */
+async function queueCommand(sessionId, type, payload, what) {
+  const once = current => onLink(c => {
+    const heard = c.revisionOf(sessionId)
+    return c.commandTo(sessionId, type, payload, { baseRevision: current !== undefined ? current : (heard === undefined ? -1 : heard) })
+  })
+  let r = await once()
+  if (turnedDown(r, 'proto.staleRevision') && Number.isInteger(r.revisionAtDecision)) r = await once(r.revisionAtDecision)
+  if (turnedDown(r)) throw refusalReason(sessionId, r, what)
+  // The phone lists the session again on this, as it does after a message
+  if (r && r.status === 'accepted') notifyCb()
   return r
+}
+
+/**
+ * The phone's 立即发送 on a message that is waiting: ZCode cuts the answer
+ * that is running short and starts with that message (see
+ * ZcodeRelayClient.sendQueuedNowTo).
+ */
+function sendQueuedNow(sessionId, queueItemId) {
+  return queueCommand(sessionId, 'sendQueuedNow', { queueItemId }, '立即发送请求')
+}
+
+/** The phone's 继续排队中的消息, for a queue that a stop put on hold (see ZcodeRelayClient.resumeQueueTo). */
+function resumeQueue(sessionId) {
+  return queueCommand(sessionId, 'setAutoDrain', { autoDrain: true }, '继续排队消息的请求')
 }
 
 function createSession() {
@@ -954,7 +1117,8 @@ function peekStreamOverlay(sessionId) {
 
 module.exports = {
   LIVE_CAPS, ATTACHMENT_MAX_BYTES, UPLOAD_PATH_PREFIX, readDeviceConfig, readJwt,
-  getClient, sendMessage, stopSession, upload, createSession, isReady, liveInfo, onSessionEvent,
+  DELIVERIES, TAKEN,
+  getClient, sendMessage, stopSession, sendQueuedNow, resumeQueue, upload, createSession, isReady, liveInfo, onSessionEvent,
   peekStreamOverlay,
   // for the connector's tests: the envelope logic is on the client, and the
   // real one opens a socket to ZCode's relay in its constructor chain

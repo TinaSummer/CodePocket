@@ -1,73 +1,82 @@
 <view class="setup-page">
-  <view class="setup-card">
-    <view class="setup-brand">
-      <image class="setup-logo" src="/assets/logo.png" mode="aspectFit" />
-      <text class="setup-title">CodePocket</text>
-      <text class="setup-subtitle">你的全能 AI 随身控制台</text>
+  <!-- ═══ 品牌 ──────── -->
+  <view class="su-hero">
+    <image class="su-logo" src="/assets/logo.png" mode="aspectFit" />
+    <view class="su-hero-text">
+      <text class="su-name">CodePocket</text>
+      <text class="su-tag">把电脑上的 AI 编程助手装进口袋</text>
     </view>
+  </view>
 
-    <!-- 使用说明 -->
-    <view class="guide-toggle" bindtap="onToggleGuide">
-      <text class="guide-toggle-text">使用说明</text>
-      <text class="guide-toggle-arrow">^</text>
+  <!-- ═══ 这是什么 ──────── -->
+  <view class="su-card">
+    <text class="su-card-title">这是什么</text>
+    <text class="su-p">CodePocket 让你在手机上接着用电脑里的 <text class="su-b">Claude Code / Codex / Deva</text>：出门在外也能发指令、看它改了什么、审阅文件、回复它提的问题。电脑那边该跑的还在电脑上跑，手机只是一个随身控制台。</text>
+    <text class="su-p">适合：通勤路上让它先干活、离开工位后收通知、睡前看一眼任务跑完没有、临时让它改个小文件。</text>
+
+    <view class="su-nologin">
+      <text class="su-nologin-title">无需登录</text>
+      <text class="su-nologin-p">没有账号、没有密码、不绑定手机号。配对靠一把 Key：小程序生成一把，电脑上的 Connector 拿同一把连上来，两边对上就是你的。Key 只存在你自己的手机和电脑里，我们服务器不保存、也不需要知道你是谁。</text>
     </view>
-    <view wx:if="{{showGuide}}" class="guide-content">
-      <view class="guide-section">
-        <text class="guide-label">前提条件</text>
-        <text class="guide-text">电脑终端已能正常运行 claude 命令（Claude Code CLI）</text>
-        <text class="guide-text" style="color:#667eea;" bindtap="onGoGuide">未安装？查看安装指南 →</text>
-      </view>
-      <view class="guide-section">
-        <text class="guide-label">首次配对</text>
-        <text class="guide-step">1. 点击下方命令框复制，在电脑终端粘贴运行</text>
-        <text class="guide-step">2. 命令会自动安装 Connector 并用你的 Key 启动</text>
-        <text class="guide-step">3. 终端显示"已连接中继"后，小程序自动跳转</text>
-      </view>
-      <view class="guide-section">
-        <text class="guide-label">后续使用</text>
-        <text class="guide-text">终端只需运行以下命令即可（等同于直接运行 claude），无需再加 --key：</text>
-        <view class="command-box" bindtap="onCopyRun" style="margin-top: 8rpx;">
-          <text class="command-text">codepocket</text>
+  </view>
+
+  <!-- ═══ 已配对（回来看教程的人） ──────── -->
+  <view wx:if="{{step === 'paired'}}" class="su-card">
+    <view class="su-paired-head">
+      <view class="su-paired-dot"></view>
+      <text class="su-paired-title">已配对</text>
+    </view>
+    <text class="su-p">这台手机已经和你的电脑配对过。要接着用，在电脑终端运行：</text>
+    <view class="command-box" bindtap="onCopyRun">
+      <text class="command-text">codepocket start</text>
+      <text class="command-copy">复制</text>
+    </view>
+    <view class="su-paired-actions">
+      <view class="su-btn-primary" bindtap="onBackToSessions">回到会话</view>
+      <text class="reset-btn" bindtap="onResetKey">重新配对</text>
+    </view>
+    <text class="su-hint">「重新配对」会作废当前 Key，电脑那边要重新运行配对命令。</text>
+  </view>
+
+  <!-- ═══ 如何配对（首次 / 未配对成功） ──────── -->
+  <view wx:if="{{step !== 'paired'}}" class="su-card">
+    <text class="su-card-title">如何配对</text>
+    <text class="su-p su-muted">一次配好，以后不用再管。全程约 1 分钟。</text>
+
+    <view class="su-step">
+      <view class="su-num {{step === 'show_command' || step === 'connecting' ? 'active' : 'done'}}">1</view>
+      <view class="su-step-body">
+        <text class="su-step-title">电脑上运行一条命令</text>
+        <text class="su-p">在电脑终端里粘贴下面这条命令并回车。它会自动安装 Connector，并用你这台手机的 Key 启动。需要电脑已装 Node.js（没装会提示你怎么装）。</text>
+        <view class="command-box" bindtap="onCopyCommand">
+          <text class="command-text" selectable="{{true}}">{{command || '正在生成…'}}</text>
           <text class="command-copy">复制</text>
         </view>
-      </view>
-      <view class="guide-section">
-        <text class="guide-label">开源</text>
-        <text class="guide-text" bindtap="onCopyGithub">Connector 开源代码：github.com/TinaSummer/codepocket-cli（点击复制链接）</text>
+        <text class="su-hint">复制后在终端粘贴运行，一键完成安装和连接</text>
       </view>
     </view>
 
-    <view wx:if="{{step === 'show_command' || step === 'connecting'}}" class="setup-steps">
-      <view class="setup-step">
-        <view class="step-num active">1</view>
-        <view class="step-content">
-          <text class="step-title">在终端运行以下命令</text>
-          <view class="command-box" bindtap="onCopyCommand">
-            <text class="command-text" selectable="{{true}}" style="color:#e5e6eb;">{{command}}</text>
-            <text class="command-copy" style="color:#667eea;">复制</text>
-          </view>
-          <text class="step-hint">复制后在终端粘贴运行，一键完成安装和连接</text>
+    <view class="su-step">
+      <view class="su-num {{step === 'connecting' ? 'active' : step === 'connected' ? 'done' : ''}}">2</view>
+      <view class="su-step-body">
+        <text class="su-step-title">等它连上</text>
+        <view wx:if="{{step === 'connecting'}}" class="connecting">
+          <view class="connecting-dots"><view /><view /><view /></view>
+          <text class="connecting-text">等待终端连接…</text>
         </view>
-      </view>
-      <view class="setup-step">
-        <view class="step-num {{step === 'connecting' ? 'active' : step === 'connected' ? 'done' : ''}}">2</view>
-        <view class="step-content">
-          <text class="step-title">等待连接</text>
-          <view wx:if="{{step === 'connecting'}}" class="connecting">
-            <view class="connecting-dots"><view /><view /><view /></view>
-            <text class="connecting-text">等待终端连接...</text>
-          </view>
-          <view wx:if="{{step === 'connected'}}" class="connecting">
-            <text class="connected-text">已连接</text>
-          </view>
+        <view wx:if="{{step === 'connected'}}" class="connecting">
+          <text class="connected-text">已连接</text>
         </view>
+        <text wx:else class="su-p">终端出现「已连接中继」后，这个页面会自动跳到会话列表。</text>
       </view>
     </view>
 
-    <view wx:if="{{step === 'connected'}}" class="setup-success">
-      <view class="success-icon"></view>
-      <text class="success-title">已连接</text>
-      <text class="success-hint">正在加载会话...</text>
+    <view class="su-step">
+      <view class="su-num {{step === 'connected' ? 'done' : ''}}">3</view>
+      <view class="su-step-body">
+        <text class="su-step-title">开始用</text>
+        <text class="su-p">Hub 在跑之后，手机上点「新建会话」选一种助手（Claude Code / Codex / ZCode / Deva）就能给它发消息，它干活的过程实时显示在这里。四种助手对电脑的要求不一样，见下方「详细用法」。</text>
+      </view>
     </view>
 
     <view wx:if="{{error}}" class="setup-error">
@@ -77,24 +86,126 @@
 
     <view wx:if="{{step === 'show_command' || step === 'connecting'}}" class="setup-reset">
       <text class="reset-btn" bindtap="onResetConnection">重新连接</text>
+      <text class="reset-btn troubleshoot-btn" bindtap="onShowTroubleshoot">连不上？</text>
       <text class="reset-btn" bindtap="onResetKey">重置 Key</text>
-      <text class="reset-btn" bindtap="onShowRelayConfig">Relay 地址{{relayUrlDisplay ? '：' + relayUrlDisplay : ''}}</text>
-      <text class="reset-btn troubleshoot-btn" bindtap="onShowTroubleshoot">连接问题排查</text>
     </view>
+  </view>
 
-    <view wx:if="{{step === 'connected' || step === 'loading' || error}}" class="setup-reset">
-      <text class="reset-btn troubleshoot-btn" bindtap="onShowTroubleshoot">连接问题排查</text>
+  <view wx:if="{{step === 'connected'}}" class="su-card su-success">
+    <view class="success-icon"></view>
+    <text class="success-title">已连接</text>
+    <text class="success-hint">正在加载会话…</text>
+  </view>
+
+  <!-- ═══ 详细说明（默认展开，配对过的人不用再看） ──────── -->
+  <view class="su-card">
+    <view class="guide-toggle" bindtap="onToggleGuide">
+      <text class="guide-toggle-text">{{step === 'paired' ? '用法说明' : '详细用法'}}</text>
+      <text class="guide-toggle-arrow">{{showGuide ? '收起' : '展开'}}</text>
     </view>
+    <view wx:if="{{showGuide}}" class="guide-content">
 
-    <view class="setup-contact">
-      <button class="guide-contact-btn" open-type="contact">联系客服</button>
+      <view class="guide-section">
+        <text class="guide-label">准备电脑</text>
+        <text class="guide-text">需要：一台能上网的 Mac / Linux，装好 Node.js 18 以上，并且电脑上已经能正常跑 <text class="su-code">claude</text> 命令（Claude Code CLI）。</text>
+        <text class="guide-link" bindtap="onGoGuide">还没装 Claude Code？看安装指南 →</text>
+      </view>
+
+      <view class="guide-section">
+        <text class="guide-label">日常怎么开：先启动 Hub</text>
+        <text class="guide-text">配对只需一次。以后每天要用，在电脑终端运行这一条，把后台服务（Hub）拉起来：</text>
+        <view class="command-box" bindtap="onCopyRun">
+          <text class="command-text">codepocket start</text>
+          <text class="command-copy">复制</text>
+        </view>
+        <text class="guide-text">它在后台常驻，终端可以直接关掉。电脑休眠或重启后它会停，再跑一次就行。</text>
+        <view class="su-cmd-row" bindtap="onCopyStatus">
+          <text class="su-cmd">codepocket status</text>
+          <text class="su-cmd-desc">看 Hub 在不在跑</text>
+        </view>
+        <view class="su-cmd-row" bindtap="onCopyStop">
+          <text class="su-cmd">codepocket stop</text>
+          <text class="su-cmd-desc">关掉 Hub</text>
+        </view>
+        <view class="su-cmd-row" bindtap="onCopyLogs">
+          <text class="su-cmd">codepocket logs</text>
+          <text class="su-cmd-desc">看运行日志</text>
+        </view>
+      </view>
+
+      <view class="guide-section">
+        <text class="guide-label">四种助手，开法不一样</text>
+        <text class="guide-text">手机上「新建会话」时选哪种助手，电脑那边的启动方式不同，对电脑的要求也不同：</text>
+
+        <view class="su-agent">
+          <text class="su-agent-name">Claude Code</text>
+          <text class="guide-step">· Hub 会直接在电脑上拉起一个 Claude Code 进程，你不用开终端</text>
+          <text class="guide-step">· 只需 <text class="su-code">codepocket start</text> 在跑，电脑上已装好 <text class="su-code">claude</text> 命令即可</text>
+          <text class="guide-step">· 按目录归档：同一个文件夹下的会话会归到一起</text>
+        </view>
+
+        <view class="su-agent">
+          <text class="su-agent-name">Codex</text>
+          <text class="guide-step">· 同样由 Connector 直接启动（走 Codex 的 app-server），不需要打开 Codex 桌面端</text>
+          <text class="guide-step">· 只需 <text class="su-code">codepocket start</text> 在跑，电脑上已装好 <text class="su-code">codex</text></text>
+        </view>
+
+        <view class="su-agent">
+          <text class="su-agent-name">ZCode（GLM）</text>
+          <text class="guide-step">· 会话是让 ZCode 桌面端帮你创建的，所以 <text class="su-b">ZCode 必须在电脑上开着</text>，并且打开了「远控」</text>
+          <text class="guide-step">· 用的目录是 ZCode 当前激活的工作区，手机上选的目录只作参考</text>
+          <text class="guide-step">· ZCode 没开时新建会失败，提示「需 ZCode 桌面端在线」</text>
+        </view>
+
+        <view class="su-agent">
+          <text class="su-agent-name">Deva</text>
+          <text class="guide-step">· 会话通过 Deva 的「手机」通道创建，所以 <text class="su-b">Deva 桌面端必须开着</text></text>
+          <text class="guide-step">· 第一次用要多做一步配对：Deva 里「手机」面板 → 右上「+」添加「Deva 手机版」→ 二维码上方选「局域网」→「复制链接」，然后终端运行 <text class="su-code">codepocket deva-pair 链接</text>。只需一次</text>
+          <text class="guide-step">· 用哪个角色、哪个目录，以 Deva 里角色自己的设置为准</text>
+        </view>
+
+        <text class="guide-text" style="margin-top: 16rpx;">已经开着的会话（比如你在电脑上正在跑的 Claude Code）也会出现在手机上，这种不需要 Hub 拉起，但 Hub 得在跑才看得到。</text>
+      </view>
+
+      <view class="guide-section">
+        <text class="guide-label">手机上能做什么</text>
+        <text class="guide-step">· 发消息、发图、发文件给电脑上的 AI（和坐在电脑前打字一样）</text>
+        <text class="guide-step">· 实时看它读了什么、改了什么、跑什么命令</text>
+        <text class="guide-step">· 它问你「要不要执行」时，直接在手机上批</text>
+        <text class="guide-step">· 点开它改的文件看预览，Markdown 直接渲染</text>
+        <text class="guide-step">· 在「电脑文件」里浏览电脑上的目录</text>
+      </view>
+
+      <view class="guide-section">
+        <text class="guide-label">连不上了怎么办</text>
+        <text class="guide-text">电脑休眠、合盖、重启都会让 Hub 停掉。回到电脑前先 <text class="su-code">codepocket status</text> 看一眼，没在跑就 <text class="su-code">codepocket start</text>。之前的会话都还在，手机端会自动重连，不用重新配对。</text>
+      </view>
+
+      <view class="guide-section">
+        <text class="guide-label">安全</text>
+        <text class="guide-text">手机和电脑之间的消息经过中继服务器转发，内容用你的 Key 派生加密，服务器看不到明文。Connector 只在你电脑上跑，不会动你 Key 以外的任何东西。想换手机或换电脑，在设置里「重置 Key」重新配对即可，旧 Key 立刻失效。</text>
+      </view>
+
+      <view class="guide-section">
+        <text class="guide-label">开源</text>
+        <text class="guide-link" bindtap="onCopyGithub">Connector 源码：github.com/TinaSummer/CodePocket（点击复制）</text>
+      </view>
+
     </view>
   </view>
 
   <view class="setup-footer">
-    <text class="footer-slogan">Powered by Local Claude Code.</text>
+    <text class="footer-slogan">CodePocket · 随身控制台</text>
   </view>
 
+  <view wx:if="{{step === 'connected' || step === 'loading' || error}}" class="setup-reset">
+    <text class="reset-btn troubleshoot-btn" bindtap="onShowTroubleshoot">连不上？看排查</text>
+  </view>
+  <view wx:if="{{step === 'paired'}}" class="setup-reset">
+    <text class="reset-btn troubleshoot-btn" bindtap="onShowTroubleshoot">连不上？看排查</text>
+  </view>
+
+  <!-- Troubleshoot modal -->
   <view wx:if="{{showTroubleshoot}}" class="troubleshoot-mask" bindtap="onHideTroubleshoot">
     <view class="troubleshoot-panel" catchtap="">
       <view class="ts-header">
@@ -109,7 +220,7 @@
             <text class="ts-key-text">{{relayKey || '未获取'}}</text>
             <text class="ts-copy-btn" bindtap="onCopyKey">复制</text>
           </view>
-          <text class="ts-hint">终端执行以下命令查看 Key：</text>
+          <text class="ts-hint">终端执行以下命令查看电脑上的 Key：</text>
           <view class="ts-cmd-box">
             <text class="ts-cmd-text">cat ~/.codepocket/config.json</text>
             <text class="ts-copy-btn" bindtap="onCopyCmd1">复制</text>

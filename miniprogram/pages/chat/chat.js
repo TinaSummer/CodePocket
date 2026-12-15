@@ -8,7 +8,7 @@
  */
 
 const { createParser, formatTime, isObject, generateId, unwrapEnvelope, extractToolResultText, normalizeAttachments, formatSize, extOf, noteProducedFile } = require('../../utils/message-parser')
-const { PROVIDERS, DEFAULT_CAPS, providerOf, capsOf, kindLabel } = require('../../utils/providers')
+const { PROVIDERS, DEFAULT_CAPS, SEND_MODES, providerOf, capsOf, kindLabel, getCachedProviders } = require('../../utils/providers')
 const imageCache = require('../../utils/image-cache')
 const phoneActions = require('../../utils/phone-actions')
 
@@ -244,6 +244,10 @@ Page({
     linkDown: '', // status line while the relay/hub link is unusable ('' = fine)
     yoloMode: false,
     queuedCount: 0,
+    // How the next message is taken while the agent answers (SEND_MODES),
+    // for a session with sendNow — the chip beside the input
+    sendMode: 'queue',
+    sendModeLabel: '排队',
     wallpaperClass: '',
     wallpaperCustomPath: '',
     cardMode: false,
@@ -255,6 +259,20 @@ Page({
     editingIndex: -1,
     compacting: false,
     compactProgress: 0,
+    // ── 自定义导航 + 缪斯玩偶头部 ──
+    statusBarHeight: 20,
+    navBarHeight: 44,
+    navTotalHeight: 64,   // statusBar + navBar，给 fixed 状态条当 top
+    statusTop: 64,        // 状态条出现时消息区的 padding-top
+    sessionTitle: '对话',
+    sessionModel: '',
+    sessionDir: '',
+    personaName: '',
+    headerName: 'Claude', // 玩偶下的名字：角色名 > agent 名
+    mascotState: 'idle',
+    showJumpBottom: false,  // idle | thinking | off
+    mascotPanelOpen: false,
+    statusText: '已连接',
     visibleTimeIdx: -1,
     shareImagePath: '',
     selecting: false,
@@ -282,6 +300,7 @@ Page({
     if (a.text !== b.text || a.hasProcess !== b.hasProcess || a.procCount !== b.procCount || a.processOpen !== b.processOpen) return false
     //「排队中」on the bubble goes when the server picks the message up
     if (!!a.queued !== !!b.queued) return false
+    if (a.queueItemId !== b.queueItemId) return false
     const al = a.liveItems || [], bl = b.liveItems || []
     if (al.length !== bl.length) return false
     for (let i = 0; i < al.length; i++) {
@@ -448,6 +467,9 @@ Page({
     } else if (!animating) {
       this._isNearBottom = atBottom
     }
+    // 离开底部时浮出「一键到底」胶囊（Muse 同款）
+    const showJump = !this._isNearBottom && !!viewportHeight
+    if (showJump !== this.data.showJumpBottom) this.setData({ showJumpBottom: showJump })
 
     // Clear stale scrollToId so setData doesn't re-trigger it
     if (this.data.scrollToId && !this._isNearBottom) {
@@ -463,21 +485,39 @@ Page({
     const urlProvider = PROVIDERS[options.provider]
     this.setData({
       sessionId,
+      sessionTitle: this._sessionName,
       ...(urlProvider ? { provider: urlProvider.key, providerLabel: urlProvider.label } : {}),
     })
+    // 自定义导航：量出状态栏 + 导航栏高度（胶囊位置推算），导航栏区域用页面自绘
+    try {
+      const win = wx.getWindowInfo ? wx.getWindowInfo() : wx.getSystemInfoSync()
+      const statusBarHeight = win.statusBarHeight || 20
+      const menu = wx.getMenuButtonBoundingClientRect()
+      const navBarHeight = (menu.top - statusBarHeight) * 2 + menu.height
+      this._navBase = statusBarHeight + navBarHeight
+      this._museHeaderExtra = 38 // 玩偶头部比普通导航多出的高度（px，与 wxml 内联高度一致）
+      this.setData({
+        statusBarHeight,
+        navBarHeight,
+        navTotalHeight: this._navBase,
+        statusTop: this._navBase + 28,
+      })
+    } catch {}
     wx.setNavigationBarTitle({ title: this._sessionName })
 
-    // Load wallpaper
-    try {
-      const wp = wx.getStorageSync('chat_wallpaper')
-      if (wp) {
-        if (wp.type === 'preset') this.setData({ wallpaperClass: wp.id })
-        else if (wp.type === 'custom') this.setData({ wallpaperCustomPath: wp.path })
-      }
-    } catch {}
+    // Load wallpaper（缺省缪斯）
+    const theme = require('../../utils/theme')
+    const wp = theme.readWallpaper()
+    if (wp.type === 'preset') this.setData({ wallpaperClass: theme.wallpaperClass(wp) })
+    else if (wp.type === 'custom') this.setData({ wallpaperCustomPath: wp.path })
+    // 缪斯头部更高：fixed 状态条要下移到玩偶头部之下
+    if (this.data.wallpaperClass === 'muse' && this._museHeaderExtra) {
+      const base = this._navBase + this._museHeaderExtra
+      this.setData({ navTotalHeight: base, statusTop: base + 28 })
+    }
 
     // Load card mode
-    this.setData({ cardMode: wx.getStorageSync('chat_card_style') === '1' })
+    this.setData({ cardMode: theme.readCardStyle() })
 
     const relay = require('../../utils/relay')
     // autoConnect answers "cannot connect" when there is no key to pair with —
@@ -590,6 +630,7 @@ Page({
       if (!data || !Array.isArray(data.messages)) return
       const raw = data.messages
       if (this.data.linkDown) this.setData({ linkDown: '' })
+      this._syncMascot()
       this._hasMoreMessages = !!data.page?.hasMore
       this._nextBeforeSeq = data.page?.nextBeforeSeq || null
       // Track highest seq for 0-RTT SSE gap detection
@@ -658,10 +699,14 @@ Page({
           const caps = capsOf(sessionDetail.session)
           if (provider.key !== this.data.provider || provider.label !== this.data.providerLabel) {
             this.setData({ provider: provider.key, providerLabel: provider.label })
+            this._syncHeaderName()
           }
           if (JSON.stringify(caps) !== JSON.stringify(this.data.caps)) {
             this.setData({ caps })
           }
+          // 标题 / 模型 / 角色：以 hub 的会话元数据为准，进页面后跟随变化
+          // （URL 里的 name 只是首屏兜底；Deva 要到首轮回复后才有标题）
+          this._applySessionMeta(sessionDetail.session)
         }
 
         if (pendingKeys.length > 0) {
@@ -748,8 +793,10 @@ Page({
 
         if (isActive && !this.data.thinking) {
           this.setData({ thinking: true })
+          this._syncMascot()
         } else if (!isActive && this.data.thinking) {
           this.setData({ thinking: false })
+          this._syncMascot()
           // Turn finished — intermediate blocks hide themselves via the
           // render condition (!_isProc || processOpen || live); no data
           // mutation needed here.
@@ -763,6 +810,7 @@ Page({
       else if (m.indexOf('Hub offline') >= 0) this.setData({ linkDown: '终端未连接' })
       else if (m === 'Request timeout') this.setData({ linkDown: '连接超时' })
       else if (e && e.status === 503) this.setData({ linkDown: '未连接到服务' })
+      this._syncMascot()
     } finally {
       this._loadingMessages = false
       if (this._needsReload) {
@@ -959,6 +1007,75 @@ Page({
     return this._aborted
   },
 
+  /** 会话元数据 → 标题 / 模型 / 角色（hub 为准，URL name 只是首屏兜底） */
+  _applySessionMeta(sess) {
+    const meta = (sess && sess.metadata) || {}
+    const patch = {}
+    const name = typeof meta.name === 'string' && meta.name.trim() ? meta.name.trim() : ''
+    if (name && name !== this.data.sessionTitle) {
+      patch.sessionTitle = name
+      this._sessionName = name
+      wx.setNavigationBarTitle({ title: name })
+    }
+    const model = typeof meta.model === 'string' ? meta.model.trim() : ''
+    if (model !== this.data.sessionModel) patch.sessionModel = model
+    // 工作目录：hub 给的是绝对路径；没有就不显示这一行
+    const dir = typeof meta.path === 'string' ? meta.path.trim() : ''
+    if (dir !== this.data.sessionDir) patch.sessionDir = dir
+    // persona id → 展示名（providers 缓存里有 personas 列表；拿不到就退回 id）
+    const pid = typeof meta.persona === 'string' ? meta.persona : ''
+    let pname = ''
+    if (pid) {
+      const list = getCachedProviders() || []
+      const p = list.find(x => x.key === this.data.provider) || list.find(x => x.key === 'deva')
+      const hit = p && Array.isArray(p.personas) ? p.personas.find(r => r.id === pid) : null
+      pname = hit ? hit.name : pid
+    }
+    if (pname !== this.data.personaName) patch.personaName = pname
+    if (Object.keys(patch).length) this.setData(patch)
+    this._syncHeaderName()
+  },
+
+  /** 玩偶下显示谁在干活：角色名（小码酱）优先，否则 agent 名（Claude / Deva / ZCode / Codex） */
+  _syncHeaderName() {
+    const next = this.data.personaName || this.data.providerLabel || 'Claude'
+    if (next !== this.data.headerName) this.setData({ headerName: next })
+  },
+
+  /** 玩偶三态：断开(linkDown) > 思考中(thinking) > 空闲；状态文案跟随 */
+  _syncMascot() {
+    const { linkDown, thinking, mascotState } = this.data
+    const next = linkDown ? 'off' : thinking ? 'thinking' : 'idle'
+    const text = linkDown ? (linkDown || '未连接') : thinking ? '思考中…' : '已连接'
+    if (next === mascotState && text === this.data.statusText) return
+    this.setData({ mascotState: next, statusText: text })
+  },
+
+  onTapMascot() { this.setData({ mascotPanelOpen: true }) },
+  onCopyDir() {
+    const d = this.data.sessionDir
+    if (!d) return
+    wx.setClipboardData({ data: d })
+  },
+  onCloseMascotPanel() { this.setData({ mascotPanelOpen: false }) },
+  onMaskMove() {},
+  noop() {},
+  onToggleYolo() {
+    const next = !this.data.yoloMode
+    this.setData({ yoloMode: next })
+    try { wx.setStorageSync(`yolo_${this.data.sessionId}`, next ? '1' : '') } catch {}
+    if (next) this._refreshSessionDetail()
+  },
+  onPanelSessions() {
+    this.setData({ mascotPanelOpen: false })
+    wx.switchTab({ url: '/pages/index/index' })
+  },
+  onNavBack() {
+    const pages = getCurrentPages()
+    if (pages.length > 1) wx.navigateBack()
+    else wx.switchTab({ url: '/pages/index/index' })
+  },
+
   async _refreshSessionDetail() {
     const relay = require('../../utils/relay')
     try {
@@ -969,6 +1086,9 @@ Page({
       const requests = agentState.requests || {}
       const pendingKeys = Object.keys(requests)
       const remoteControlled = !!agentState.controlledByUser
+
+      // 标题/模型/角色跟随 hub（轮询路径）
+      this._applySessionMeta(sess)
 
       // Auto-approve in YOLO mode
       if (pendingKeys.length > 0 && this.data.yoloMode) {
@@ -1003,8 +1123,10 @@ Page({
         const isActive = !!sess.thinking
         if (isActive && !this.data.thinking) {
           this.setData({ thinking: true })
+          this._syncMascot()
         } else if (!isActive && this.data.thinking) {
           this.setData({ thinking: false })
+          this._syncMascot()
           this._scheduleSaveCache()
         }
       }
@@ -1209,6 +1331,7 @@ Page({
     // Reconnected / paired — catch up anything missed while offline
     if (msg.type === 'paired') {
       if (this.data.linkDown) this.setData({ linkDown: '' })
+      this._syncMascot()
       this.loadMessages()
       return
     }
@@ -1225,6 +1348,7 @@ Page({
         wx.showToast({ title: msg.error || '尝试过于频繁，请稍后重试', icon: 'none' })
       } else if (msg.code === 'hub_offline') {
         this.setData({ linkDown: '终端未连接' })
+        this._syncMascot()
       }
       return
     }
@@ -1232,6 +1356,7 @@ Page({
       // The computer went offline (relay dropped the hub). Stop the live
       // indicators; the next `paired` frame reloads the real state.
       this.setData({ linkDown: '终端未连接', thinking: false })
+      this._syncMascot()
       return
     }
     if (msg.type !== 'sse-event') return
@@ -1277,12 +1402,14 @@ Page({
         if (evt.data.thinking && !this.data.thinking) {
           thinkingChanged = true
           this.setData({ thinking: true })
+          this._syncMascot()
           // The pending "处理中..." row is appended under the last message
           // and pushes the view off the bottom — follow it when pinned
           if (this._isNearBottom) this.scrollToBottom(false)
         } else if (!evt.data.thinking && this.data.thinking) {
           thinkingChanged = true
           this.setData({ thinking: false })
+          this._syncMascot()
           this._scheduleSaveCache()
         }
       }
@@ -1329,6 +1456,16 @@ Page({
     const tooBig = selectedFiles.find((f) => f.size > MAX_FILE_BYTES)
     if (tooBig) {
       wx.showToast({ title: `「${tooBig.name}」超过 50 MB`, icon: 'none' })
+      return
+    }
+
+    // How this one is taken while the agent is still answering: the chip's
+    // pick, for this one message. Waiting its turn (the first of the choices)
+    // is what an agent does with any message, so nothing is asked for then.
+    const delivery = this.data.caps.sendNow && this.data.sendMode !== 'queue' ? this.data.sendMode : ''
+    if (delivery === 'guide' && (selectedImages.length > 0 || selectedFiles.length > 0)) {
+      // Steering goes with what the agent is doing; a file can only wait its turn
+      wx.showToast({ title: '引导当前任务不能带图片或文件，请先切换发送方式', icon: 'none', duration: 2500 })
       return
     }
 
@@ -1407,13 +1544,16 @@ Page({
           path: uploadRes.path,
         })
       }
-      await relay.sendMessage(this.data.sessionId, sendText, attachments, localId)
+      await relay.sendMessage(this.data.sessionId, sendText, attachments, localId, delivery)
       this.setData({ sending: false, uploadNote: '' })
+      // The pick was for this one message; the next waits its turn again
+      if (delivery) this._setSendMode('queue')
     } catch (err) {
       console.error('[chat] send failed', err)
       // Remove optimistic bubble so retrying won't duplicate it
       const cleaned = (this.data.messages || []).filter((m) => m && m.id !== localMsgId)
       this.setData({ sending: false, thinking: false, messages: cleaned, uploadNote: '' })
+      this._syncMascot()
       this._offerResumeOrRetry(err, sendText, selectedImages, selectedFiles)
     }
   },
@@ -1430,20 +1570,34 @@ Page({
   async _offerResumeOrRetry(err, text, selectedImages, selectedFiles) {
     const relay = require('../../utils/relay')
     const timedOut = err && err.message === 'Request timeout'
+    if (providerOf({ id: this.data.sessionId }).key === PROVIDERS.codex.key &&
+        /already has an active writer/i.test(err && err.message || '')) {
+      // Keep anything the user started typing during the failed request.
+      this.setData({
+        inputText: [text, this.data.inputText].filter(Boolean).join('\n'),
+        selectedImages: [...(selectedImages || []), ...(this.data.selectedImages || [])],
+        selectedFiles: [...(selectedFiles || []), ...(this.data.selectedFiles || [])],
+      })
+      wx.showModal({
+        title: 'Codex 会话正在被占用',
+        content: '请在电脑端关闭这条 Codex 对话，或退出正在使用它的终端 Codex。草稿已保留，释放会话后可重新发送。',
+        showCancel: false,
+        confirmText: '知道了',
+      })
+      return
+    }
     let inactive = false
-    let persistent = false
-    // Only probe session state when the link answered (non-timeout error) —
-    // on a dead link this GET would just burn another 20s before the modal.
-    if (!timedOut) {
+    let persistent = !!providerOf({ id: this.data.sessionId }).persistent
+    // Store-backed sessions resume during send. Keep the original error even
+    // when fetching session detail would also fail.
+    if (!timedOut && !persistent) {
       try {
         const data = await relay.getSessionDetail(this.data.sessionId)
-        inactive = !!(data && data.session && !data.session.active)
-        persistent = !!providerOf(data && data.session).persistent
+        const session = data && data.session
+        inactive = !!(session && !session.active)
+        persistent = !!providerOf(session).persistent
       } catch {}
     }
-    // Persistent-store agents (GLM) are idle whenever no turn is running and
-    // resume is a no-op for them — 继续对话 would hide the real error behind
-    // a button that can't fix anything.
     if (inactive && !persistent) {
       wx.showModal({
         title: '对话已结束',
@@ -1831,11 +1985,13 @@ Page({
     relay.abortSession(this.data.sessionId)
       .then(async () => {
         this.setData({ aborting: false, thinking: false })
+        this._syncMascot()
         wx.showToast({ title: '已中断', icon: 'none' })
         await this.loadMessages()
       })
       .catch((err) => {
         this.setData({ aborting: false, thinking: false })
+        this._syncMascot()
         // A server that answered "no" (a ZCode session the desktop would not
         // stop, a hub that is offline) is worth a line — in silence the answer
         // just seemed to carry on
@@ -1843,6 +1999,55 @@ Page({
           wx.showToast({ title: require('../../utils/file-open').errorMessage(err).slice(0, 40), icon: 'none', duration: 2500 })
         }
       })
+  },
+
+  /**
+   * How the next message is taken while the agent is still answering — the
+   * chip beside the input (agents with sendNow). The pick is for the next
+   * message only: 立即发送 cuts the running answer short, and that should
+   * never be a standing setting.
+   */
+  onPickSendMode() {
+    if (!this.data.caps.sendNow) return
+    wx.showActionSheet({
+      itemList: SEND_MODES.map((m) => m.item),
+      success: (res) => {
+        const mode = SEND_MODES[res.tapIndex]
+        if (mode) this._setSendMode(mode.key)
+      },
+    })
+  },
+
+  _setSendMode(key) {
+    const mode = SEND_MODES.find((m) => m.key === key) || SEND_MODES[0]
+    this.setData({ sendMode: mode.key, sendModeLabel: mode.label })
+  },
+
+  /**
+   * A tap on a message that is waiting (「排队中」): while the agent is
+   * answering, deliver that one now — it cuts the answer short; with the
+   * queue put on hold by a stop, let the waiting messages run again.
+   */
+  onQueuedTap(e) {
+    const queueItemId = e.currentTarget.dataset.id
+    if (!this.data.caps.sendNow || !queueItemId) return
+    const relay = require('../../utils/relay')
+    const fileOpen = require('../../utils/file-open')
+    const sessionId = this.data.sessionId
+    const answering = !!this.data.thinking
+    wx.showActionSheet({
+      itemList: [answering ? '立即发送这条（会中断当前回答）' : '继续发送排队中的消息'],
+      success: async (res) => {
+        try {
+          if (answering) await relay.sendQueuedNow(sessionId, queueItemId)
+          else await relay.resumeQueue(sessionId)
+          await this.loadMessages()
+        } catch (err) {
+          // The agent's own reason for not taking it is worth reading
+          wx.showToast({ title: fileOpen.errorMessage(err).slice(0, 40), icon: 'none', duration: 2500 })
+        }
+      },
+    })
   },
 
   // ── Image attachment ──
@@ -2263,6 +2468,10 @@ Page({
       .exec()
   },
 
+  onTapJumpBottom() {
+    this.scrollToBottom(true)
+  },
+
   scrollToBottom(animated = true) {
     setTimeout(() => {
       // Anchor on the trailing spacer, not the last message: with a long
@@ -2387,11 +2596,9 @@ Page({
         return
       }
       const canvas = res[0].node
-      let wallpaper = ''
-      try {
-        const wp = wx.getStorageSync('chat_wallpaper')
-        if (wp && wp.type === 'preset') wallpaper = wp.id
-      } catch {}
+      const theme = require('../../utils/theme')
+      const wp = theme.readWallpaper()
+      const wallpaper = wp.type === 'preset' ? wp.id : ''
       const config = { width: 750, wallpaper, cardMode: this.data.cardMode, maxMsgPerSession: 30, maxTextLen: 500 }
       try {
         const { layoutAndPaint } = require('../../utils/canvas-renderer')

@@ -40,13 +40,27 @@
 
 /* ── Editing mode ── */
 
+/* The selection actions float where the 新建会话 bar sits (hidden while
+   editing): on a long list the top of the page was a long scroll away from
+   the rows being picked */
 .edit-bar {
+  position: fixed;
+  z-index: 10;
+  left: 24rpx;
+  right: 24rpx;
+  bottom: calc(128rpx + env(safe-area-inset-bottom));
+  min-height: 76rpx;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 20rpx 32rpx;
-  background: var(--bg-2);
-  border-bottom: 1rpx solid var(--border-1);
+  padding: 0 28rpx 0 32rpx;
+  background: rgba(246, 248, 255, 0.94);
+  border: 1rpx solid #fff;
+  border-radius: var(--r-pill);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 12rpx 36rpx rgba(33, 38, 89, 0.14);
 }
 
 .edit-info {
@@ -56,13 +70,16 @@
 
 .edit-bar-actions {
   display: flex;
-  gap: 32rpx;
+  /* the whole bar height is each button's tap target */
+  align-self: stretch;
 }
 
 .edit-btn {
-  font-size: 26rpx;
+  display: flex;
+  align-items: center;
+  padding: 0 20rpx;
+  font-size: 28rpx;
   color: var(--primary);
-  padding: 8rpx 0;
 }
 
 .edit-btn-danger {
@@ -108,24 +125,24 @@
 
 .session-fab {
   position: fixed;
-  right: 40rpx;
-  bottom: calc(60rpx + env(safe-area-inset-bottom));
-  width: 100rpx;
-  height: 100rpx;
-  border-radius: 50%;
-  background: var(--primary);
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 8rpx 24rpx rgba(102, 126, 234, 0.35);
+  background: var(--primary);
   z-index: 10;
+  left: 24rpx;
+  right: 24rpx;
+  bottom: calc(128rpx + env(safe-area-inset-bottom));
+  height: 76rpx;
+  border-radius: var(--r-lg);
+  box-shadow: 0 8rpx 24rpx rgba(67, 56, 202, 0.24);
 }
 
 .session-fab-text {
-  font-size: 48rpx;
   color: #fff;
   line-height: 1;
-  margin-top: -4rpx;
+  font-size: 28rpx;
+  font-weight: 600;
 }
 
 /* ── New session dialog ── */
@@ -370,4 +387,322 @@
   font-size: 28rpx;
   color: var(--text-3);
   flex-shrink: 0;
+}
+
+.session-page {
+  box-sizing: border-box;
+  padding-bottom: calc(232rpx + env(safe-area-inset-bottom));
+  background: linear-gradient(155deg, #f5f7fb 20%, #edf0fc 100%);
+}
+
+.session-card {
+  border-radius: var(--r-xl);
+  box-shadow: 0 6rpx 22rpx rgba(33, 38, 89, 0.05);
+}
+
+/* ═══════════════════════════════════════════
+   缪斯壁纸下的会话列表
+   对标 Muse 的 Connectors 页：灰底 #f3f4f6 + 白色分组卡 + 发丝分割线，
+   标题 17pt 常规字重 #212121，分组标题 15pt 灰 #595a5e，强调色只有黑。
+   挂在 .session-page.muse 上（settings 选「缪斯」壁纸时 index.js 给根节点加）。
+   ═══════════════════════════════════════════ */
+
+.session-page.muse {
+  background: #f3f4f6;
+  padding: 0 0 calc(232rpx + env(safe-area-inset-bottom));
+}
+
+/* 不画大标题：系统导航栏已有「会话」，再画一个就重了；分组标题自带 28rpx 顶距 */
+
+/* 分组标题：进行中 / 最近 */
+.session-page.muse .section-label {
+  display: block;
+  padding: 28rpx 44rpx 12rpx calc(44rpx + 8rpx);
+  font-size: 28rpx;
+  line-height: 1.3;
+  color: #595a5e;
+}
+
+/* 分组卡：白底圆角，里面的卡片只画分割线不画自己的圆角和阴影 */
+.session-page.muse .session-group {
+  margin: 0 44rpx;
+  background: #ffffff;
+  border-radius: 30rpx;
+  overflow: hidden;
+}
+
+.session-page.muse .session-card {
+  background: #ffffff;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  margin: 0;
+  padding: 26rpx 28rpx 26rpx 28rpx;
+  position: relative;
+}
+
+/* 发丝分割线：从标题起点（和状态点对齐）向右，和 Muse 的 60pt 缩进一个意思 */
+.session-page.muse .session-card + .session-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 56rpx;
+  right: 0;
+  height: 1rpx;
+  background: #e5e5e5;
+  transform: scaleY(0.75);
+}
+
+.session-page.muse .session-card:active {
+  background: #fafafa;
+}
+
+/* 编辑态：选中行用极淡灰底，不用紫 */
+.session-page.muse .session-card.selected {
+  background: #f3f4f6;
+}
+
+/* 行头：状态点 + 标题 + 右侧时间 */
+.session-page.muse .session-card-header {
+  gap: 14rpx;
+  margin-bottom: 0;
+}
+
+.session-page.muse .session-status-dot {
+  width: 12rpx;
+  height: 12rpx;
+}
+
+.session-page.muse .session-status-dot.active {
+  background: #30d158;
+  box-shadow: 0 0 10rpx rgba(48, 209, 88, 0.45);
+}
+
+.session-page.muse .session-status-dot.idle {
+  background: #ff9f0a;
+}
+
+.session-page.muse .session-status-dot.stopped {
+  background: #c7c7cc;
+}
+
+.session-page.muse .session-name {
+  font-size: 32rpx;
+  font-weight: 500;
+  color: #212121;
+  line-height: 1.35;
+}
+
+/* 编辑态复选框：黑边黑底 */
+.session-page.muse .session-checkbox {
+  border-color: #c7c7cc;
+}
+
+.session-page.muse .session-checkbox.checked {
+  border-color: #111112;
+  background: #111112;
+}
+
+/* 路径 / 摘要：和标题左对齐（缩进 = 点宽 + gap） */
+.session-page.muse .session-meta,
+.session-page.muse .session-summary {
+  margin-left: 26rpx;
+  color: #8a8a8e;
+}
+
+.session-page.muse .session-meta {
+  font-size: 24rpx;
+  line-height: 1.5;
+}
+
+.session-page.muse .session-summary {
+  font-size: 26rpx;
+  color: #616266;
+  line-height: 1.55;
+  margin-top: 6rpx;
+}
+
+/* 徽章行：agent 标签变描边胶囊，待审批变黑底 */
+.session-page.muse .session-badges {
+  margin-left: 26rpx;
+  margin-top: 14rpx;
+  gap: 10rpx;
+}
+
+.session-page.muse .badge {
+  font-size: 20rpx;
+  font-weight: 500;
+  padding: 2rpx 14rpx;
+  line-height: 1.6;
+  background: transparent;
+  color: #616266;
+  border: 1rpx solid #e5e5e5;
+}
+
+.session-page.muse .badge-pending {
+  background: #111112;
+  color: #ffffff;
+  border-color: #111112;
+}
+
+.session-page.muse .badge-codex,
+.session-page.muse .badge-zcode,
+.session-page.muse .badge-deva,
+.session-page.muse .badge-dsh {
+  background: transparent;
+  color: #616266;
+}
+
+/* 行内动作：停止 / 恢复，小圆改中性 */
+.session-page.muse .action-stop {
+  background: #ff3b30;
+}
+
+.session-page.muse .action-resume {
+  background: #111112;
+}
+
+/* 时间：放在标题右侧、动作键左边 */
+.session-page.muse .session-time {
+  font-size: 22rpx;
+  color: #a0a0a5;
+  flex-shrink: 0;
+  margin-left: 8rpx;
+}
+
+/* 没有动作键的行用右箭头收尾（Muse 列表行的 chevronRight） */
+.session-page.muse .session-chevron {
+  flex-shrink: 0;
+  font-size: 36rpx;
+  line-height: 1;
+  color: #c7c7cc;
+  margin-left: 4rpx;
+  margin-top: -4rpx;
+}
+
+/* 筛选 chips：白胶囊描边，选中黑底 */
+.session-page.muse .filter-chips {
+  padding: 0 44rpx;
+  margin: 12rpx 0 4rpx;
+  box-sizing: border-box;
+}
+
+.session-page.muse .filter-chip {
+  background: #ffffff;
+  color: #616266;
+  border: 1rpx solid #e5e5e5;
+  height: 60rpx;
+  padding: 0 24rpx;
+}
+
+.session-page.muse .filter-chip.selected {
+  background: #111112;
+  color: #ffffff;
+  border-color: #111112;
+}
+
+/* FAB：黑色胶囊，不带紫影 */
+/* 新建会话长条：黑色实心胶囊（Muse 主键），与白卡同宽 */
+.session-page.muse .session-fab {
+  left: 44rpx;
+  right: 44rpx;
+  background: #111112;
+  border-radius: 999rpx;
+  height: 88rpx;
+  box-shadow: 0 8rpx 24rpx rgba(0, 0, 0, 0.18);
+}
+
+.session-page.muse .session-fab-text {
+  font-weight: 600;
+  font-size: 28rpx;
+  color: #ffffff;
+}
+
+/* 编辑工具条：白玻璃胶囊，浮在新建立条的位置（同一组 44rpx 内缩 / 88rpx 高），
+   列表从下面滚过时透得出来；主色黑，删除是唯一的红 */
+.session-page.muse .edit-bar {
+  left: 44rpx;
+  right: 44rpx;
+  min-height: 88rpx;
+  padding: 0 20rpx 0 36rpx;
+  background: rgba(255, 255, 255, 0.86);
+  border-color: rgba(255, 255, 255, 0.9);
+  border-radius: 999rpx;
+  -webkit-backdrop-filter: blur(24rpx) saturate(1.4);
+  backdrop-filter: blur(24rpx) saturate(1.4);
+  box-shadow: 0 8rpx 24rpx rgba(0, 0, 0, 0.1);
+}
+
+.session-page.muse .edit-btn {
+  color: #111112;
+}
+
+.session-page.muse .edit-btn-danger {
+  color: #ff3b30;
+}
+
+/* 新建会话弹窗：整张卡就是玻璃（底层是列表+遮罩，透得出来），
+   卡里的长条 / 输入框再叠一层更深的玻璃——两层都有东西可透，长条才真是半透明的 */
+.session-page.muse .ns-overlay {
+  background: rgba(0, 0, 0, 0.25);
+  backdrop-filter: blur(10rpx);
+  -webkit-backdrop-filter: blur(10rpx);
+}
+.session-page.muse .ns-dialog {
+  background: rgba(255, 255, 255, 0.72);
+  border: 1rpx solid rgba(255, 255, 255, 0.9);
+  border-radius: 32rpx;
+  backdrop-filter: blur(40rpx) saturate(1.4);
+  -webkit-backdrop-filter: blur(40rpx) saturate(1.4);
+  box-shadow: 0 24rpx 64rpx rgba(0, 0, 0, 0.14);
+}
+
+/* 目录长条 + 路径输入框：卡内再叠一层，透出卡下面的列表 */
+.session-page.muse .ns-input,
+.session-page.muse .ns-dir-list {
+  background: rgba(0, 0, 0, 0.045);
+  border: 1rpx solid rgba(0, 0, 0, 0.04);
+  backdrop-filter: blur(24rpx);
+  -webkit-backdrop-filter: blur(24rpx);
+}
+.session-page.muse .ns-dir-item {
+  border-bottom-color: rgba(0, 0, 0, 0.04);
+}
+.session-page.muse .ns-dir-item:active {
+  background: rgba(0, 0, 0, 0.035);
+}
+
+.session-page.muse .ns-btn-cancel {
+  background: rgba(0, 0, 0, 0.06);
+  color: #111112;
+}
+
+.session-page.muse .ns-btn-ok,
+.session-page.muse .ns-path-go {
+  background: #111112;
+}
+
+.session-page.muse .ns-provider-pill {
+  background: rgba(0, 0, 0, 0.05);
+  color: #616266;
+}
+
+.session-page.muse .ns-provider-pill.selected {
+  background: #111112;
+  color: #ffffff;
+}
+
+/* 空态：灰底上白圆图标去掉渐变 */
+.session-page.muse .session-empty-icon {
+  background: #ffffff;
+}
+
+.session-page.muse .session-empty-retry {
+  color: #111112;
+  border-color: #111112;
+}
+
+.session-page.muse .session-empty-cmd {
+  background: #ffffff;
+  color: #111112;
 }

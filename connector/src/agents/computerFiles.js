@@ -40,8 +40,11 @@ function allowed(real) {
 /**
  * The real path behind a phone-supplied path (~ allowed). Refuses anything
  * that is not under home or is hidden, and a path that does not exist.
+ * `within` is a folder whose hidden state is forgiven: the session's own
+ * folder (ZCode keeps it under ~/.zcode, a Claude project may live in a
+ * dot-prefixed dir) — what the agent wrote there is what the phone previews.
  */
-function locate(requested) {
+function locate(requested, within) {
   if (typeof requested !== 'string' || !requested.trim()) throw refuse(400, '缺少路径')
   const expanded = requested.trim().replace(/^~(?=$|[\\/])/, os.homedir())
   if (!path.isAbsolute(expanded)) throw refuse(400, '需要绝对路径')
@@ -50,8 +53,17 @@ function locate(requested) {
     if (e.code === 'ENOENT' || e.code === 'ENOTDIR') throw refuse(404, '文件不存在（可能已被删除或移动）')
     throw refuse(500, `无法访问：${e.message}`)
   }
-  if (!allowed(real)) throw refuse(403, '只能访问 home 目录里非隐藏的文件')
+  if (!allowed(real) && !underFolder(real, within)) throw refuse(403, '只能访问 home 目录里非隐藏的文件')
   return real
+}
+
+/** True when `real` is under the folder `dir` (both absolute, after realpath) — hidden or not. */
+function underFolder(real, dir) {
+  if (typeof dir !== 'string' || !dir) return false
+  let base
+  try { base = fs.realpathSync(path.resolve(dir.replace(/^~(?=$|[\\/])/, os.homedir()))) } catch { return false }
+  const rel = path.relative(base, real)
+  return !(rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel))
 }
 
 /** One folder: { path, parent, home, entries }, folders first. `parent` is '' at home. */
@@ -82,15 +94,44 @@ async function list(requested) {
   return { path: dir, parent: dir === h ? '' : path.dirname(dir), home: h, entries }
 }
 
-/** { filename, content: base64 } of one file, up to MAX_BYTES. */
-async function read(requested) {
-  const file = locate(requested)
+/** { filename, content: base64 } of one file, up to MAX_BYTES. `within` — see locate(). */
+async function read(requested, within) {
+  const file = locate(requested, within)
   const st = await fs.promises.stat(file)
   if (!st.isFile()) throw refuse(400, '这是一个文件夹，不是文件')
   if (st.size > MAX_BYTES) {
-    throw refuse(413, `文件太大（${Math.round(st.size / 1024 / 1024)} MB），上限 ${MAX_BYTES / 1024 / 1024} MB`)
+    throw refuse(413, `文件太大（${Math.round(st.size / 1024 / 1024)} MB)，上限 ${MAX_BYTES / 1024 / 1024} MB`)
   }
   try { return { filename: path.basename(file), content: (await fs.promises.readFile(file)).toString('base64') } } catch (e) {
+    throw refuse(500, `无法读取文件：${e.message}`)
+  }
+}
+
+/**
+ * A preview of a file the agent named — the hub already refused it as outside
+ * the session's working directory, so what is left is a path somewhere else
+ * under home. Hidden is forgiven here (not in the 电脑文件 browser): what an
+ * agent wrote into ~/.cache, ~/Library/… is exactly what the phone wants to
+ * see; the browser stays strict because there the user picks the path.
+ */
+async function previewRead(requested) {
+  if (typeof requested !== 'string' || !requested.trim()) throw refuse(400, '缺少路径')
+  const expanded = requested.trim().replace(/^~(?=$|[\\/])/, os.homedir())
+  if (!path.isAbsolute(expanded)) throw refuse(400, '需要绝对路径')
+  let real
+  try { real = fs.realpathSync(path.resolve(expanded)) } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') throw refuse(404, '文件不存在（可能已被删除或移动）')
+    throw refuse(500, `无法访问：${e.message}`)
+  }
+  const rel = path.relative(home(), real)
+  const outside = rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)
+  if (outside) throw refuse(403, '只能访问 home 目录里的文件')
+  const st = await fs.promises.stat(real)
+  if (!st.isFile()) throw refuse(400, '这是一个文件夹，不是文件')
+  if (st.size > MAX_BYTES) {
+    throw refuse(413, `文件太大（${Math.round(st.size / 1024 / 1024)} MB)，上限 ${MAX_BYTES / 1024 / 1024} MB`)
+  }
+  try { return { filename: path.basename(real), content: (await fs.promises.readFile(real)).toString('base64') } } catch (e) {
     throw refuse(500, `无法读取文件：${e.message}`)
   }
 }
@@ -119,11 +160,16 @@ async function exists(raw) {
 
 /** {status, data} for a /api/fs route, or null when the path is not one of them. */
 function handle(method, p, query = {}) {
-  const route = p === '/api/fs/list' ? list : p === '/api/fs/read' ? read : p === '/api/fs/exists' ? exists : null
+  const route = p === '/api/fs/list' ? list
+    : p === '/api/fs/read' ? read
+    : p === '/api/fs/preview' ? previewRead
+    : p === '/api/fs/exists' ? exists
+    : null
   if (!route) return null
   if (method !== 'GET') return Promise.resolve({ status: 405, data: { error: 'method not allowed' } })
-  return route(p === '/api/fs/exists' ? query.paths : query.path)
-    .then(data => ({ status: 200, data: p === '/api/fs/read' ? { success: true, data } : data }))
+  const arg = p === '/api/fs/exists' ? query.paths : query.path
+  return route(arg)
+    .then(data => ({ status: 200, data: (p === '/api/fs/read' || p === '/api/fs/preview') ? { success: true, data } : data }))
     .catch(e => ({ status: e.status || 500, data: { error: e.message } }))
 }
 
@@ -131,6 +177,7 @@ module.exports = {
   MAX_BYTES,
   list,
   read,
+  previewRead,
   exists,
   handle,
   allowed,   // the boundary on its own, for a reader that resolves paths itself (zcodeStore)

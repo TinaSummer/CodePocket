@@ -1,0 +1,39 @@
+/* 缪斯列表预览：直接吃真列表的样式（index.wxss 里已有 .session-page.muse 整套） */
+@import "../index/index.wxss";
+
+/* 返回键：和对话预览页同一个 */
+.mp-back {
+  position: fixed;
+  top: 16rpx;
+  right: 24rpx;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 8rpx;
+  height: 56rpx;
+  padding: 0 20rpx 0 14rpx;
+  border-radius: 999rpx;
+  background: #ffffff;
+  border: 1rpx solid #e5e5e5;
+  box-shadow: 0 4rpx 16rpx rgba(0, 0, 0, 0.06);
+  color: #111112;
+  font-size: 24rpx;
+}
+
+.mp-back:active {
+  background: #f3f4f6;
+}
+
+.mp-back-arrow {
+  width: 14rpx;
+  height: 14rpx;
+  border-left: 3rpx solid #111112;
+  border-bottom: 3rpx solid #111112;
+  transform: rotate(45deg);
+  margin-right: -4rpx;
+}
+
+/* 预览页没有 tab 栏，FAB 不用给 tab 让位 */
+.session-page.muse .session-fab {
+  bottom: calc(32rpx + env(safe-area-inset-bottom));
+}

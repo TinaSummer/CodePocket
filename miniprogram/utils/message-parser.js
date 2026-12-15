@@ -462,7 +462,11 @@ function createParser() {
       // Sent, but still waiting behind the answer that is running: the server
       // leaves invokedAt empty until it picks the message up (chat.js counts
       // these as「排队中」)
-      if (m.invokedAt === null && m.status !== 'failed') parsed.queued = true
+      if (m.invokedAt === null && m.status !== 'failed') {
+        parsed.queued = true
+        // What a command about this one waiting message names it by
+        if (typeof m.queueItemId === 'string') parsed.queueItemId = m.queueItemId
+      }
       return parsed
     }
 

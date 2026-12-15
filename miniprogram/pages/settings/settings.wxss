@@ -125,13 +125,14 @@
 }
 
 /* Default (white) */
-.wp-default { background: #ffffff; border: 3rpx solid #e5e6eb; }
+.wp-simple { background: linear-gradient(180deg, #ffffff, #f5f7fa); border: 3rpx solid #e5e6eb; }
 
 /* Preset gradient swatches */
 .wp-paper { background: linear-gradient(180deg, #fefcf3, #f5f0e8); }
 .wp-misty { background: linear-gradient(180deg, #e8ecf1, #d5dee7); }
 .wp-peach { background: linear-gradient(135deg, #ffecd2, #fcb69f); }
 .wp-night { background: linear-gradient(135deg, #232526, #414345); }
+.wp-muse { background: #fafafa; border: 3rpx solid #e9eaec; }
 
 /* Add custom button */
 .wp-add {
@@ -251,3 +252,163 @@
   border: none;
 }
 .contact-btn-sm::after { border: none; }
+
+.settings-page {
+  box-sizing: border-box;
+  padding-bottom: calc(128rpx + env(safe-area-inset-bottom));
+  background: linear-gradient(155deg, #f5f7fb 20%, #edf0fc 100%);
+}
+
+.settings-group {
+  border-color: #fff;
+  border-radius: var(--r-xl);
+  box-shadow: 0 6rpx 22rpx rgba(33, 38, 89, 0.05);
+}
+
+.section-label,
+.settings-value.muted {
+  color: var(--text-3);
+}
+
+.settings-label {
+  color: var(--text-1);
+}
+
+/* ═══════════════════════════════════════════
+   缪斯壁纸下的设置页（对标 Muse Connectors 页）
+   灰底 #f3f4f6 + 白卡 30rpx + 行高 114rpx + 分割线对齐标题；
+   图标白底方块 + 黑色细线；强调只有黑，链接蓝 #0064d4。
+   挂在 .settings-page.muse 上（settings.js 按当前壁纸加）。
+   ═══════════════════════════════════════════ */
+
+.settings-page.muse {
+  padding: 8rpx 0 calc(128rpx + env(safe-area-inset-bottom));
+  background: #f3f4f6;
+}
+
+.settings-page.muse .section-label {
+  margin: 0;
+  padding: 28rpx 44rpx 12rpx calc(44rpx + 8rpx);
+  font-size: 28rpx;
+  font-weight: 400;
+  line-height: 1.3;
+  color: #616266;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.settings-page.muse .settings-group {
+  margin: 0 44rpx;
+  border: none;
+  border-radius: 30rpx;
+  box-shadow: none;
+  overflow: hidden;
+}
+
+.settings-page.muse .settings-row {
+  position: relative;
+  min-height: 114rpx;
+  padding: 26rpx 28rpx;
+  box-sizing: border-box;
+  border-bottom: none;
+  gap: 20rpx;
+}
+.settings-page.muse .settings-row:active { background: #fafafa; }
+/* 分割线从标题处起（图标 56 + 间距 20 + 左 28），不穿过图标 */
+.settings-page.muse .settings-row + .settings-row::before {
+  content: '';
+  position: absolute; left: 104rpx; right: 0; top: 0;
+  height: 1rpx; background: rgba(0, 0, 0, 0.06);
+}
+
+.settings-page.muse .settings-icon {
+  width: 56rpx; height: 56rpx;
+  border-radius: 14rpx;
+  background: #ffffff;
+  border: 1rpx solid rgba(0, 0, 0, 0.06);
+  box-sizing: border-box;
+}
+.settings-page.muse .si-img { width: 30rpx; height: 30rpx; }
+
+.settings-page.muse .settings-label {
+  color: #111112;
+  font-size: 30rpx;
+  font-weight: 400;
+}
+.settings-page.muse .settings-value { font-size: 26rpx; color: #111112; }
+.settings-page.muse .settings-value.muted { color: #8a8a8e; }
+.settings-page.muse .settings-value.success { color: #00b42a; }
+
+/* 简洁 / 精致：两枚胶囊，选中黑实心 */
+.settings-page.muse .style-toggle {
+  background: transparent;
+  border-radius: 999rpx;
+  gap: 12rpx;
+  overflow: visible;
+}
+.settings-page.muse .style-option {
+  padding: 10rpx 24rpx;
+  font-size: 24rpx;
+  line-height: 1.3;
+  color: #616266;
+  background: transparent;
+  border: 1rpx solid #e5e5e5;
+  border-radius: 999rpx;
+}
+.settings-page.muse .style-option.active {
+  background: #111112;
+  border-color: #111112;
+  color: #ffffff;
+  font-weight: 500;
+}
+
+/* 壁纸选择器：并进外观组下面，同一张卡的样子 */
+.settings-page.muse .wallpaper-picker {
+  margin: 12rpx 44rpx 0;
+  padding: 24rpx 24rpx 20rpx;
+  border: none;
+  border-radius: 30rpx;
+  box-shadow: none;
+}
+.settings-page.muse .wp-option.active .wp-swatch {
+  border-color: #111112;
+  box-shadow: none;
+}
+.settings-page.muse .wp-name { color: #8a8a8e; }
+.settings-page.muse .wp-option.active .wp-name { color: #111112; font-weight: 400; }
+.settings-page.muse .wp-add { border-color: #c7c7cc; background: transparent; }
+.settings-page.muse .wp-add-icon { color: #c7c7cc; }
+
+/* 底部弹层（排查 / Key 管理 / 使用说明） */
+.settings-page.muse .troubleshoot-mask { background: rgba(0, 0, 0, 0.35); }
+.settings-page.muse .troubleshoot-panel { border-radius: 36rpx 36rpx 0 0; background: #ffffff; }
+.settings-page.muse .ts-header { padding: 36rpx 36rpx 20rpx; border-bottom-color: rgba(0, 0, 0, 0.06); }
+.settings-page.muse .ts-title { color: #111112; font-weight: 600; }
+.settings-page.muse .ts-close { color: #8a8a8e; }
+.settings-page.muse .ts-section-title { color: #111112; font-weight: 600; }
+.settings-page.muse .ts-text { color: #616266; }
+.settings-page.muse .ts-hint { color: #8a8a8e; }
+.settings-page.muse .ts-link { color: #0064d4; }
+.settings-page.muse .ts-key-box,
+.settings-page.muse .ts-cmd-box { background: #f3f4f6; border-radius: 16rpx; }
+.settings-page.muse .ts-key-text,
+.settings-page.muse .ts-cmd-text { color: #111112; }
+.settings-page.muse .ts-copy-btn { color: #0064d4; }
+.settings-page.muse .ts-retry-btn,
+.settings-page.muse .contact-btn-sm {
+  background: #111112;
+  border-radius: 999rpx;
+  color: #ffffff;
+  font-weight: 500;
+}
+.settings-page.muse .km-name { color: #111112; font-weight: 400; }
+.settings-page.muse .km-meta { color: #8a8a8e; }
+.settings-page.muse .km-row { border-bottom-color: rgba(0, 0, 0, 0.06); }
+.settings-page.muse .km-action {
+  color: #f53f3f; border-color: rgba(245, 63, 63, 0.4); border-radius: 999rpx;
+}
+.settings-page.muse .revoked-badge { background: rgba(245, 63, 63, 0.08); color: #f53f3f; }
+
+/* 底部关于 */
+.settings-page.muse .about-name { color: #111112; font-weight: 600; }
+.settings-page.muse .about-slogan { color: #8a8a8e; }

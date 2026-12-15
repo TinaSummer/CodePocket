@@ -2,6 +2,7 @@ const MOCK = false
 
 const { providerOf, capsOf, normalizeProviders, FALLBACK_PROVIDERS, setCachedProviders, PROVIDERS } = require('../../utils/providers')
 const phoneActions = require('../../utils/phone-actions')
+const hiddenSessions = require('../../utils/hidden-sessions')
 
 function formatRelative(ts) {
   if (!ts) return ''
@@ -29,12 +30,20 @@ function mapSession(s) {
     badgeClass: provider.badgeClass,
     canStop: caps.stop !== false,
     canResume: caps.resume !== false,
+    canDelete: provider.deletable !== false,
     active: !!s.active,
     thinking: !!s.thinking,
     summary: (meta.summary && meta.summary.text) || '',
     pendingCount: s.pendingRequestsCount || 0,
     timeStr: formatRelative(s.updatedAt || s.activeAt),
+    // Hidden on this phone as of this version of the session (hidden-sessions)
+    updatedAt: Number(s.updatedAt || s.activeAt) || 0,
   }
+}
+
+// 缪斯列表按「进行中 / 最近」分两张卡，wxml 要知道有没有进行中的会话
+function hasActiveSession(sessions) {
+  return (sessions || []).some((s) => s.active)
 }
 
 Page({
@@ -43,6 +52,8 @@ Page({
 
   data: {
     sessions: [],
+    hasActive: false,
+    wallpaperClass: '',
     loading: false,
     hubOffline: false,
     rateLimited: false,   // relay answered pair-error rate_limited
@@ -96,6 +107,12 @@ Page({
         return
       }
       this._restoreCache()
+      // 从没连上过（本地一条会话缓存都没有）：这把 Key 还没配对成功，去配对页
+      // 看怎么开 Hub，而不是落在一个「终端未连接」的空列表上。
+      if (!this._everPaired()) {
+        wx.redirectTo({ url: '/pages/setup/setup' })
+        return
+      }
       this.loadSessions()
       this._loadProviders()
     }
@@ -107,9 +124,33 @@ Page({
     try {
       const cached = wx.getStorageSync('sessions_cache')
       if (cached && Array.isArray(cached.sessions) && cached.sessions.length > 0) {
-        this.setData({ sessions: cached.sessions, loading: false })
+        const sessions = hiddenSessions.withoutHidden(cached.sessions)
+        this.setData({ sessions, loading: false, hasActive: hasActiveSession(sessions) })
       }
     } catch {}
+  },
+
+  // 有过会话缓存 = 这把 Key 曾经配对成功过。没缓存 + Hub 不在线 = 从没连上，
+  // 该去看配对教程而不是对着空列表发呆。
+  onGoSetup() {
+    wx.navigateTo({ url: '/pages/setup/setup' })
+  },
+
+  _everPaired() {
+    try {
+      const cached = wx.getStorageSync('sessions_cache')
+      return !!(cached && Array.isArray(cached.sessions) && cached.sessions.length > 0)
+    } catch (e) {
+      return false
+    }
+  },
+
+  _redirectIfNeverPaired() {
+    if (this._everPaired()) return
+    // 防抖：loadSessions 和 ws 事件可能前后脚各报一次 offline
+    if (this._setupRedirected) return
+    this._setupRedirected = true
+    wx.redirectTo({ url: '/pages/setup/setup' })
   },
 
   _saveCache(sessions) {
@@ -152,11 +193,11 @@ Page({
         return
       }
       const raw = data.sessions
-      const sessions = raw.map(s => {
+      const sessions = hiddenSessions.withoutHidden(raw.map(s => {
         const mapped = mapSession(s)
         mapped._selected = this.data.editing && this.data.selectedIds.indexOf(mapped.id) >= 0
         return mapped
-      })
+      }))
       // Filter chips appear only when the list actually mixes providers
       const present = [...new Set(sessions.map(s => s.provider || 'claude'))]
       const providerChips = present.length > 1
@@ -166,7 +207,7 @@ Page({
       const providerFilter = providerChips.some(c => c.key === this.data.providerFilter)
         ? this.data.providerFilter
         : ''
-      this.setData({ sessions, loading: false, providerChips, providerFilter })
+      this.setData({ sessions, loading: false, providerChips, providerFilter, hasActive: hasActiveSession(sessions) })
       this._saveCache(sessions)
       this._cleanMessageCaches(raw)
     } catch (e) {
@@ -174,6 +215,7 @@ Page({
       const msg = e.message || ''
       if (msg.indexOf('Hub offline') >= 0) {
         this.setData({ loading: false, hubOffline: true })
+        this._redirectIfNeverPaired()
       } else {
         this.setData({ loading: false })
         if (msg.indexOf('Invalid token') >= 0 || msg.indexOf('Unauthorized') >= 0) {
@@ -184,6 +226,12 @@ Page({
   },
 
   onShow() {
+    const tabBar = this.getTabBar && this.getTabBar()
+    if (tabBar) tabBar.setData({ activePage: 'index', muse: require('../../utils/theme').isMuse() })
+    // 缪斯壁纸下列表页也跟着换皮（和 chat 页同一开关，不要求「精致」消息风格）
+    const theme = require('../../utils/theme')
+    const cls = theme.wallpaperClass()
+    if (cls !== this.data.wallpaperClass) this.setData({ wallpaperClass: cls })
     if (!MOCK) {
       // Redirect only when there's genuinely no key (never paired / revoked);
       // a not-yet-ready socket is a normal cold-start state, not a setup need.
@@ -271,6 +319,7 @@ Page({
       // the terminal" is the wrong advice when it is already running.
       if (msg.code === 'hub_offline') {
         this.setData({ loading: false, hubOffline: true, rateLimited: false, connectFailed: false })
+        this._redirectIfNeverPaired()
       } else if (msg.code === 'rate_limited') {
         this.setData({ loading: false, hubOffline: false, rateLimited: true, connectFailed: false })
       }
@@ -333,9 +382,31 @@ Page({
   onDeleteSelected() {
     const ids = this.data.selectedIds
     if (ids.length === 0) return
+    const row = (id) => this.data.sessions.find(s => s.id === id)
+    // Nothing on the computer deletes some agents' sessions (providers.deletable):
+    // those are only hidden on this phone. An id the list no longer has still
+    // goes to the computer, as before.
+    const canDelete = (id) => {
+      const s = row(id)
+      return !s || s.canDelete !== false
+    }
+    const toDelete = ids.filter(canDelete)
+    const toHide = ids.filter(id => !canDelete(id))
+    const hideAgents = [...new Set(toHide.map(id => (row(id) || {}).agent).filter(Boolean))].join('、')
+    let title = '删除会话'
+    let content = `确定删除 ${toDelete.length} 个会话？删除后不可恢复。`
+    let confirmText = '确定'
+    if (toHide.length > 0 && toDelete.length > 0) {
+      content = `删除 ${toDelete.length} 个会话（不可恢复）；另外 ${toHide.length} 个 ${hideAgents} 会话暂不支持从手机删除，只在这台手机的列表里隐藏。`
+    } else if (toHide.length > 0) {
+      title = '隐藏会话'
+      content = `${hideAgents} 会话暂不支持从手机删除，只会从这台手机的列表里隐藏（${toHide.length} 个），电脑上的会话不受影响。之后可在「设置 → 已隐藏的会话」恢复。`
+      confirmText = '隐藏'
+    }
     wx.showModal({
-      title: '删除会话',
-      content: `确定删除 ${ids.length} 个会话？删除后不可恢复。`,
+      title,
+      content,
+      confirmText,
       confirmColor: '#f53f3f',
       success: async (res) => {
         if (!res.confirm) return
@@ -343,21 +414,46 @@ Page({
         // Each request can wait up to 20s (hub offline / reconnecting) —
         // show progress instead of silently doing nothing after the confirm.
         wx.showLoading({ title: '删除中...', mask: true })
-        let failed = 0
-        for (const id of ids) {
+        const reasons = {}   // the computer's answer → how many sessions
+        for (const id of toDelete) {
           try { await relay.deleteSession(id) }
-          catch { failed++ }
+          catch (e) {
+            const reason = ((e && e.message) || '未知错误').slice(0, 120)
+            reasons[reason] = (reasons[reason] || 0) + 1
+          }
         }
+        if (toHide.length > 0) hiddenSessions.hide(toHide.map(row).filter(Boolean))
         wx.hideLoading()
         this.setData({ editing: false, selectedIds: [] })
-        if (failed > 0) {
-          wx.showToast({ title: `${failed} 个删除失败`, icon: 'none' })
-        } else {
-          wx.showToast({ title: '已删除', icon: 'success' })
-        }
+        this._deleteResult(toDelete.length, toHide.length, reasons)
         this.loadSessions()
       },
     })
+  },
+
+  // What became of a confirmed 「删除」. The failures say why: the reason used
+  // to be dropped, leaving only "N 个删除失败".
+  _deleteResult(deleteCount, hideCount, reasons) {
+    const failed = Object.keys(reasons).reduce((n, r) => n + reasons[r], 0)
+    const deleted = deleteCount - failed
+    if (failed > 0) {
+      const why = Object.keys(reasons).map(r => `${reasons[r]} 个：${r}`).join('\n')
+      const done = [
+        deleted > 0 ? `已删除 ${deleted} 个` : '',
+        hideCount > 0 ? `已隐藏 ${hideCount} 个` : '',
+      ].filter(Boolean).join('，')
+      wx.showModal({
+        title: `${failed} 个删除失败`,
+        content: done ? `${why}\n${done}。` : why,
+        showCancel: false,
+      })
+      return
+    }
+    if (deleted > 0 && hideCount > 0) {
+      wx.showToast({ title: `已删除 ${deleted} 个，隐藏 ${hideCount} 个`, icon: 'none' })
+    } else {
+      wx.showToast({ title: hideCount > 0 ? '已隐藏' : '已删除', icon: 'success' })
+    }
   },
 
   _markSelected() {
@@ -366,12 +462,12 @@ Page({
       s._selected = ids.indexOf(s.id) >= 0
       return s
     })
-    this.setData({ sessions })
+    this.setData({ sessions, hasActive: hasActiveSession(sessions) })
   },
 
   onCopyCmd() {
     wx.setClipboardData({
-      data: 'npx @tina_summer/codepocket',
+      data: 'codepocket start',
       success: () => wx.showToast({ title: '已复制', icon: 'success' }),
     })
   },

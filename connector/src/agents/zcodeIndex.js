@@ -13,6 +13,7 @@
  */
 const fs = require('fs')
 const path = require('path')
+const zcodeStore = require('./zcodeStore')
 
 const ZCODE_DB = path.join(process.env.ZCODE_HOME || path.join(require('os').homedir(), '.zcode'), 'v2', 'tasks-index.sqlite')
 
@@ -43,10 +44,12 @@ function listSessions(limit = 60) {
       'SELECT task_id, title, task_status, provider, model, workspace_path, created_at, updated_at ' +
       'FROM tasks WHERE deleted = 0 AND archived = 0 AND host_id = \'local\' AND provider = \'glm\' ' +
       'ORDER BY updated_at DESC LIMIT ?')
+    // Not task_status: it says how the last turn ended, not whether one is running (zcodeStore.answeringSessions)
+    const answering = zcodeStore.answeringSessions()
     return stmt.all(limit).map(row => ({
       id: 'zcode:' + row.task_id,
-      active: row.task_status === 'running',
-      thinking: row.task_status === 'running',
+      active: answering.has(row.task_id),
+      thinking: answering.has(row.task_id),
       updatedAt: Number(row.updated_at) || Date.now(),
       pendingRequestsCount: 0,
       metadata: {

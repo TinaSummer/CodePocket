@@ -330,6 +330,11 @@ async function ensureLive(sessionId) {
   }
 }
 
+async function resumeSession(sessionId) {
+  await ensureLive(sessionId)
+  return sessionId
+}
+
 async function sendMessage(sessionId, text) {
   const st = await ensureLive(sessionId)
   if (st.active) throw new Error('当前 Codex 任务仍在进行，请先停止或等待完成')
@@ -430,6 +435,7 @@ module.exports = {
   LIVE_CAPS,
   onSessionEvent,
   spawnSession,
+  resumeSession,
   sendMessage,
   stop,
   approve,

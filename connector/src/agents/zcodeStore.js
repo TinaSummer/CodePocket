@@ -144,25 +144,28 @@ function readMessages(sessionId, limit, beforeSeq) {
   }
 }
 
+// ── ZCode's queue: what the user sent that is taken but not written yet ──
+//
+// A message that arrives while an answer is running waits in the queue
+// (table session_input), and becomes a message row only when that answer ends
+// (measured: sent 22:06, written 22:42). Until then the store has no row for
+// it, so every refresh from the phone dropped the bubble, and nothing said it
+// was waiting.
+//
+// A queue row is `admitted` until ZCode makes it a message (`promoted`) or
+// drops it (`cancelled`, `discarded`) — the only four states its schema
+// allows. Most rows are the user's own messages (`sendText`, typed in the
+// desktop or sent from a phone). What the runtime queues for itself — a
+// background notification, a goal — waits in the same queue: it is not
+// shown, but it counts when ZCode compares its queue with a list of ids.
+const MAX_QUEUED_ROWS = 50
+const QUEUED_ASKED = 100   // more than are listed: an empty row takes a slot, and is dropped below
+
 /**
- * What the user sent to the session that ZCode has taken but has not written
- * into the conversation yet: its own queue (table session_input).
- *
- * A message that arrives while an answer is running waits there, and becomes
- * a message row only when that answer ends (measured: sent 22:06, written
- * 22:42). Until then the store has no row for it, so every refresh from the
- * phone dropped the bubble, and nothing said it was waiting.
- *
- * A queue row is `admitted` until ZCode makes it a message (`promoted`) or
- * drops it (`cancelled`, `discarded`) — the only four states its schema
- * allows. Only `sendText` rows are listed: those are what become the user's
- * messages (typed in the desktop, or sent from a phone); what the runtime
- * queues for itself does not.
- *
- * Oldest first, in the hub's shape for a queued user message (invokedAt
- * null), which the phone counts as queued. [] when there is nothing waiting.
+ * The session's queue rows that are still waiting, oldest first:
+ * { id, kind, payload, time_created } — the user's and the runtime's own.
  */
-function queuedInputs(sessionId) {
+function queued(sessionId, limit = QUEUED_ASKED) {
   const raw = String(sessionId).replace(/^zcode:/, '')
   let db
   try {
@@ -173,28 +176,105 @@ function queuedInputs(sessionId) {
     let rows
     try {
       rows = db.prepare(
-        "SELECT id, payload, time_created FROM session_input WHERE session_id = ? AND status = 'admitted' AND kind = 'sendText' ORDER BY admitted_sequence LIMIT 50"
+        "SELECT id, kind, payload, time_created FROM session_input WHERE session_id = ? AND status = 'admitted' ORDER BY admitted_sequence LIMIT " + limit
       ).all(raw)
     } catch {
       return []   // a ZCode that has no queue table
     }
-    const out = []
+    return rows
+  } finally {
+    try { db.close() } catch {}
+  }
+}
+
+/** Of those, the user's own messages that have something in them. */
+function listed(queue) {
+  const out = []
+  for (const r of queue) {
+    if (r.kind && r.kind !== 'sendText') continue   // what the runtime queued for itself
+    const payload = safeJson(r.payload)
+    const text = payload && typeof payload.text === 'string' ? payload.text : ''
+    const attached = payload && Array.isArray(payload.attachments) ? payload.attachments : []
+    if (!text.trim() && !attached.length) continue   // nothing in it
+    out.push({ id: r.id, payload, time_created: r.time_created })
+  }
+  return out
+}
+
+/**
+ * The waiting messages of a session, oldest first, in the hub's shape for a
+ * queued user message (invokedAt null), which the phone counts as queued.
+ * Each carries the id a command about that one message names it by.
+ */
+function queuedInputs(sessionId) {
+  return listed(queued(sessionId)).slice(0, MAX_QUEUED_ROWS).map(({ id, payload, time_created }) => {
+    const text = payload && typeof payload.text === 'string' ? payload.text : ''
+    const attached = payload && Array.isArray(payload.attachments) ? listedAttachments(payload.attachments) : []
+    return {
+      id: `queued_${id}`,
+      queueItemId: id,
+      createdAt: time_created || Date.now(),
+      invokedAt: null,
+      status: 'pending',
+      content: {
+        role: 'user',
+        // The text as it was sent (a file sent along is named in it already)
+        content: { type: 'text', text, attachments: attached },
+      },
+    }
+  })
+}
+
+/** Ids of everything waiting in the session's queue, oldest first — what ZCode compares a list of held ids with. */
+function queuedIds(sessionId) {
+  return queued(sessionId, 500).map(q => q.id)
+}
+
+/** Is this one of the waiting messages? — whether there is still one for a command to act on. */
+function isQueued(sessionId, queueItemId) {
+  return typeof queueItemId === 'string' && listed(queued(sessionId)).some(q => q.id === queueItemId)
+}
+
+// ── is a session answering right now ──
+//
+// The task index says with task_status how a turn *ended* ('completed',
+// 'error', 'interrupted') while the next one is already running — never
+// 'running' on this ZCode — so the conversation store is asked instead. A
+// turn's rows are contiguous, each agent row getting its completion time when
+// its step ends: a session is answering unless its newest row is an agent row
+// that has one. Checked against ZCode's own turn table over every session
+// here (501 of 504 probes; the rest are one-second boundaries, and the seconds
+// between a message being written and its turn starting).
+const FRESH_MESSAGE_MS = 15 * 1000          // a message just written: its turn is about to start
+const STALE_STEP_MS = 30 * 60 * 1000        // an agent row that never got its completion time: the runtime was killed mid-step
+
+/** ZCode's ids (without the "zcode:" prefix) of the sessions answering right now. One scan of the store. */
+function answeringSessions(now = Date.now()) {
+  let db
+  try {
+    db = openDb()
+  } catch { return new Set() }
+
+  try {
+    let rows
+    try {
+      rows = db.prepare(
+        'SELECT m.session_id AS session_id, m.data AS data FROM message m JOIN (SELECT session_id, MAX(sequence) AS sequence FROM message GROUP BY session_id) newest ON newest.session_id = m.session_id AND newest.sequence = m.sequence'
+      ).all()
+    } catch {
+      return new Set()
+    }
+    const out = new Set()
     for (const r of rows) {
-      const payload = safeJson(r.payload)
-      const text = payload && typeof payload.text === 'string' ? payload.text : ''
-      const attached = payload && Array.isArray(payload.attachments) ? listedAttachments(payload.attachments) : []
-      if (!text.trim() && !attached.length) continue
-      out.push({
-        id: `queued_${r.id}`,
-        createdAt: r.time_created || Date.now(),
-        invokedAt: null,
-        status: 'pending',
-        content: {
-          role: 'user',
-          // The text as it was sent (a file sent along is named in it already)
-          content: { type: 'text', text, attachments: attached },
-        },
-      })
+      const info = safeJson(r.data)
+      const time = info && info.time
+      if (!time || !time.created) continue
+      const age = now - time.created
+      if (info.role === 'assistant') {
+        if (!time.completed && age < STALE_STEP_MS) out.add(r.session_id)
+      } else if (info.role === 'user' && age < FRESH_MESSAGE_MS) {
+        out.add(r.session_id)
+      }
     }
     return out
   } finally {
@@ -281,51 +361,17 @@ function refuse(status, message) {
 async function readFile(sessionId, requested) {
   if (typeof requested === 'string' && requested.startsWith('zcode-artifact://')) return readArtifact(requested)
   if (typeof requested !== 'string' || !requested.trim()) throw refuse(400, '缺少文件路径')
-  const dir = sessionDirectory(sessionId)
   let file = requested
-  if (!path.isAbsolute(file)) {
+  // ~/… 算绝对路径（previewRead 会展开它）；只有真相对路径才按会话目录解析
+  const expanded = file.replace(/^~(?=$|[\\/])/, os.homedir())
+  if (!path.isAbsolute(expanded)) {
+    const dir = sessionDirectory(sessionId)
     if (!dir) throw refuse(400, '相对路径需要该会话的项目目录')
     file = path.resolve(dir, file)
   }
-  let real
-  try {
-    real = await fs.promises.realpath(file)
-  } catch (e) {
-    const gone = e.code === 'ENOENT' || e.code === 'ENOTDIR'
-    throw refuse(gone ? 404 : 500, gone ? '文件不存在（可能已被删除或移动）' : `无法访问：${e.message}`)
-  }
-  // The session's own folder is allowed even where ZCode keeps it hidden
-  // (~/.zcode/workspace/…) — but a dot-prefixed entry inside it (.env) is not
-  const rel = inside(real, dir)
-  if (rel ? computerFiles.hidden(rel) : !computerFiles.allowed(real)) throw refuse(403, '只能访问 home 目录里非隐藏的文件')
-  let stat
-  try {
-    stat = await fs.promises.stat(real)
-  } catch (e) {
-    throw refuse(500, `无法读取文件：${e.message}`)
-  }
-  if (!stat.isFile()) throw refuse(400, '这是一个文件夹，不是文件')
-  if (stat.size > FILE_MAX_BYTES) {
-    throw refuse(413, `文件太大（${Math.round(stat.size / 1024 / 1024)} MB），预览上限 ${FILE_MAX_BYTES / 1024 / 1024} MB`)
-  }
-  try {
-    const buf = await fs.promises.readFile(real)
-    return { filename: path.basename(file), content: buf.toString('base64') }
-  } catch (e) {
-    throw refuse(500, `无法读取文件：${e.message}`)
-  }
-}
-
-/**
- * `real` as a path relative to the folder `dir`, or '' when it is not inside
- * (both real paths; a `dir` that cannot be resolved counts as no).
- */
-function inside(real, dir) {
-  if (!dir) return ''
-  let root
-  try { root = fs.realpathSync(dir) } catch { return '' }
-  const rel = path.relative(root, real)
-  return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel) ? rel : ''
+  // 预览走 previewRead（和 Deva / Codex / Claude 同一条边界）：home 下隐藏文件也放行——
+  // ZCode 的 ~/.zcode/workspace/… 里的产物正是手机要看的；home 外仍拒。
+  return computerFiles.previewRead(file)
 }
 
 // ── pictures the user sent from the phone ──
@@ -382,4 +428,4 @@ function safeJson(s) {
   try { return JSON.parse(s) } catch { return null }
 }
 
-module.exports = { available, isZcodeSession, readMessages, queuedInputs, sessionDirectory, userAttachmentNames, userAttachments, readFile, FILE_MAX_BYTES, DB }
+module.exports = { available, isZcodeSession, readMessages, queuedInputs, queuedIds, isQueued, answeringSessions, sessionDirectory, userAttachmentNames, userAttachments, readFile, FILE_MAX_BYTES, DB }

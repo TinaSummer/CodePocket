@@ -89,7 +89,8 @@ function parseTable(lines) {
   let html = '<table style="width:100%;table-layout:fixed;border-collapse:collapse;margin:12rpx 0;font-size:26rpx;line-height:1.6;word-break:break-word;">'
   dataRows.forEach((row, idx) => {
     const tag = idx === 0 ? 'th' : 'td'
-    const bg = idx === 0 ? 'background:rgba(102,126,234,0.06);font-weight:600;' : (idx % 2 === 0 ? 'background:#fafbfc;' : '')
+    // 表头浅灰，不再用品牌紫——缪斯 / 简约两种主题下都不扎眼
+    const bg = idx === 0 ? 'background:rgba(0,0,0,0.04);font-weight:600;' : (idx % 2 === 0 ? 'background:rgba(0,0,0,0.015);' : '')
     html += '<tr>'
     row.forEach(cell => {
       html += '<' + tag + ' style="border:1rpx solid #e5e6eb;padding:12rpx 16rpx;word-break:break-word;overflow-wrap:anywhere;' + bg + '">' + formatInline(cell) + '</' + tag + '>'

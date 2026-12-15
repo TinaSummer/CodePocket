@@ -21,7 +21,7 @@
   width: 48rpx;
   height: 48rpx;
   border: 4rpx solid #e5e6eb;
-  border-top-color: #667eea;
+  border-top-color: #111112;
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
 }
@@ -50,7 +50,7 @@
   margin-bottom: 16rpx;
   background: #fff;
   border-radius: 12rpx;
-  border-left: 6rpx solid #667eea;
+  border-left: 6rpx solid #111112;
 }
 
 .session-divider-name {
@@ -109,7 +109,7 @@
 .tool-card { margin: 8rpx 0; background: transparent; }
 .tool-card-header { display: flex; align-items: center; gap: 12rpx; padding: 12rpx 16rpx; }
 .tool-status-dot { width: 16rpx; height: 16rpx; border-radius: 50%; flex-shrink: 0; }
-.tool-status-dot.running { background: #667eea; }
+.tool-status-dot.running { background: #111112; }
 .tool-status-dot.completed { background: #00a856; }
 .tool-status-dot.approved { background: #00a856; }
 .tool-name { font-size: 24rpx; font-family: 'SF Mono', Menlo, Monaco, monospace; font-weight: 500; color: #4e5969; flex-shrink: 0; }
@@ -136,11 +136,11 @@
 
 /* User bubble */
 .msg-bubble-wrapper { display: flex; flex-direction: column; align-items: flex-end; max-width: 85%; margin-right: 24rpx; }
-.msg-bubble { max-width: 100%; padding: 18rpx 24rpx; font-size: 28rpx; line-height: 1.7; word-break: break-word; box-sizing: border-box; background: #667eea; border-radius: 20rpx 6rpx 20rpx 20rpx; color: #fff; }
+.msg-bubble { max-width: 100%; padding: 18rpx 24rpx; font-size: 28rpx; line-height: 1.7; word-break: break-word; box-sizing: border-box; background: #cbe5fe; border-radius: 20rpx 6rpx 20rpx 20rpx; color: #111112; }
 
 /* Footer */
 .preview-footer { display: flex; flex-direction: column; align-items: center; padding: 40rpx 0 20rpx; margin-top: 32rpx; }
-.footer-brand { font-size: 28rpx; font-weight: 700; color: #667eea; }
+.footer-brand { font-size: 28rpx; font-weight: 700; color: #111112; }
 .footer-sub { font-size: 22rpx; color: #86909c; margin-top: 8rpx; }
 
 /* Bottom action bar */
@@ -183,7 +183,7 @@
 }
 
 .action-save {
-  background: #667eea;
+  background: #111112;
   color: #fff;
 }
 

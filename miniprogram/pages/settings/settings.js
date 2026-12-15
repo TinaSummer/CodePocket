@@ -1,6 +1,7 @@
 const relay = require('../../utils/relay')
 const { normalizeProviders } = require('../../utils/providers')
 const phoneActions = require('../../utils/phone-actions')
+const hiddenSessions = require('../../utils/hidden-sessions')
 
 // Resolved per call: the relay address can change (设置 → Relay 地址) while this page is alive
 function relayHttp() {
@@ -19,12 +20,8 @@ function adminCredential() {
   return wx.getStorageSync(ADMIN_KEY_STORAGE) || wx.getStorageSync('relay_key') || ''
 }
 
-const PRESET_WALLPAPERS = [
-  { id: 'paper', name: '纸张' },
-  { id: 'misty', name: '薄雾' },
-  { id: 'peach', name: '蜜桃' },
-  { id: 'night', name: '暗夜' },
-]
+const theme = require('../../utils/theme')
+const PRESET_WALLPAPERS = theme.PRESET_WALLPAPERS
 
 Page({
   // Phone-tool confirm modal (shared with chat/index; app.js does the dispatching)
@@ -32,10 +29,10 @@ Page({
 
   data: {
     connected: false,
-    version: 'v2.0.0',
-    wallpaperName: '默认',
+    version: 'v2.7.7',
+    wallpaperName: '缪斯',
     showWallpaperPicker: false,
-    selectedWallpaper: '',
+    selectedWallpaper: 'muse',
     presetWallpapers: PRESET_WALLPAPERS,
     cardMode: false,
     showTroubleshoot: false,
@@ -44,14 +41,19 @@ Page({
     showKeyManager: false,
     keyList: [],
     keyListLoading: false,
-    showGuide: false,
     relayUrlDisplay: '',
     hubAgents: 'Claude Code',
+    // Sessions 「删除」 only hid on this phone (agents the computer can't delete for)
+    hiddenCount: 0,
+    isMuse: true,
     phoneModal: { visible: false, actionId: '', tool: '', params: {} },
   },
 
   onShow() {
-    this.setData({ connected: relay.isConnected(), cardMode: wx.getStorageSync('chat_card_style') === '1' })
+    const tabBar = this.getTabBar && this.getTabBar()
+    if (tabBar) tabBar.setData({ activePage: 'settings', muse: theme.isMuse() })
+    this.setData({ connected: relay.isConnected(), cardMode: theme.readCardStyle() })
+    this.setData({ hiddenCount: hiddenSessions.count() })
     this._loadWallpaperName()
     this._checkAdmin()
     this._loadRelayUrlDisplay()
@@ -181,23 +183,13 @@ Page({
   },
 
   _loadWallpaperName() {
-    try {
-      const wp = wx.getStorageSync('chat_wallpaper')
-      if (!wp) {
-        this.setData({ wallpaperName: '默认', selectedWallpaper: '' })
-        return
-      }
-      if (wp.type === 'preset') {
-        const p = PRESET_WALLPAPERS.find(item => item.id === wp.id)
-        this.setData({ wallpaperName: p ? p.name : wp.id, selectedWallpaper: wp.id })
-      } else if (wp.type === 'custom') {
-        this.setData({ wallpaperName: '自定义', selectedWallpaper: '__custom__' })
-      }
-    } catch {
-      this.setData({ wallpaperName: '默认', selectedWallpaper: '' })
+    const wp = theme.readWallpaper()
+    if (wp.type === 'preset') {
+      this.setData({ wallpaperName: theme.presetName(wp.id), selectedWallpaper: wp.id, isMuse: theme.isMuse(wp) })
+    } else if (wp.type === 'custom') {
+      this.setData({ wallpaperName: '自定义', selectedWallpaper: '__custom__', isMuse: false })
     }
   },
-
   onReconnect() {
     this.onHideTroubleshoot()
     wx.redirectTo({ url: '/pages/setup/setup' })
@@ -223,28 +215,33 @@ Page({
     wx.setClipboardData({ data: 'codepocket connect', success: () => wx.showToast({ title: '已复制', icon: 'success' }) })
   },
 
+  // 「删除」在本机只是隐藏（agent 没有真删）：这里一键全部放回列表
+  onRestoreHiddenSessions() {
+    if (!this.data.hiddenCount) return
+    hiddenSessions.clear()
+    this.setData({ hiddenCount: 0 })
+    wx.showToast({ title: '已恢复', icon: 'none' })
+  },
+
   onToggleWallpaperPicker() {
     this.setData({ showWallpaperPicker: !this.data.showWallpaperPicker })
   },
 
   onSelectWallpaper(e) {
     const id = e.currentTarget.dataset.id
-    if (id === '') {
+    if (id === 'muse') {
+      // 缪斯是缺省：清掉存储即回到默认
       wx.removeStorageSync('chat_wallpaper')
-      this.setData({ selectedWallpaper: '', wallpaperName: '默认' })
-      wx.showToast({ title: '已恢复默认', icon: 'none' })
-      return
+    } else {
+      wx.setStorageSync('chat_wallpaper', { type: 'preset', id })
     }
-    const preset = { type: 'preset', id }
-    wx.setStorageSync('chat_wallpaper', preset)
-    const p = PRESET_WALLPAPERS.find(item => item.id === id)
-    this.setData({ selectedWallpaper: id, wallpaperName: p ? p.name : id })
+    this.setData({ selectedWallpaper: id, wallpaperName: theme.presetName(id), isMuse: id === theme.MUSE })
     wx.showToast({ title: '壁纸已更换', icon: 'none' })
   },
 
   onToggleCardMode() {
     const newMode = !this.data.cardMode
-    wx.setStorageSync('chat_card_style', newMode ? '1' : '')
+    wx.setStorageSync('chat_card_style', newMode ? '1' : '0')
     this.setData({ cardMode: newMode })
   },
 
@@ -267,7 +264,7 @@ Page({
           fs.saveFileSync(tempPath, savedPath)
         }
         wx.setStorageSync('chat_wallpaper', { type: 'custom', path: savedPath })
-        this.setData({ selectedWallpaper: '__custom__', wallpaperName: '自定义' })
+        this.setData({ selectedWallpaper: '__custom__', wallpaperName: '自定义', isMuse: false })
         wx.showToast({ title: '壁纸已更换', icon: 'none' })
       },
     })
@@ -332,32 +329,16 @@ Page({
   },
 
   onShowGuide() {
-    this.setData({ showGuide: true })
+    // 教程只在配对页维护一份（含 Hub 启动、四种助手开法）；已配对的人进去是「已配对」态
+    wx.navigateTo({ url: '/pages/setup/setup' })
   },
 
   onGoGuide() {
-    this.setData({ showGuide: false })
     wx.navigateTo({ url: '/pages/guide/guide' })
   },
 
-  onHideGuide() {
-    this.setData({ showGuide: false })
-  },
 
-  onCopyInstallCmd() {
-    const key = wx.getStorageSync('relay_key') || 'YOUR_KEY'
-    wx.setClipboardData({
-      data: `npm i -g @tina_summer/codepocket && codepocket --key ${key}`,
-      success: () => wx.showToast({ title: '已复制', icon: 'success' }),
-    })
-  },
 
-  onCopyCodepocket() {
-    wx.setClipboardData({
-      data: 'codepocket',
-      success: () => wx.showToast({ title: '已复制', icon: 'success' }),
-    })
-  },
 
   onCopyRunKey() {
     const key = wx.getStorageSync('relay_key') || 'YOUR_KEY'

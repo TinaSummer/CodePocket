@@ -342,13 +342,18 @@ function sessionDirectory(sessionIdStr) {
  */
 async function readFile(sessionIdStr, requested) {
   let file = requested
+  let dir = null
   const expanded = typeof file === 'string' ? file.replace(/^~(?=$|[\\/])/, os.homedir()) : ''
   if (expanded && !path.isAbsolute(expanded)) {
-    const dir = sessionDirectory(sessionIdStr)
+    dir = sessionDirectory(sessionIdStr)
     if (!dir) throw Object.assign(new Error('相对路径需要该会话的工作目录'), { status: 400 })
     file = path.resolve(dir, file)
+  } else if (expanded) {
+    dir = sessionDirectory(sessionIdStr)
   }
-  return computerFiles.read(file)
+  // The session's own folder is previewable even where it is hidden
+  // 预览走 previewRead：agent 写到 ~/.xxx、~/Library 的文件也要能看，home 外仍拒
+  return computerFiles.previewRead(file)
 }
 
 module.exports = {

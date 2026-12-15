@@ -5,6 +5,8 @@
     "pages/chat/chat",
     "pages/setup/setup",
     "pages/share-preview/share-preview",
+    "pages/muse-preview/muse-preview",
+    "pages/muse-preview/sessions",
     "pages/file-preview/file-preview",
     "pages/computer-files/computer-files",
     "pages/guide/guide"
@@ -18,8 +20,9 @@
     "backgroundColorBottom": "#f9fafb"
   },
   "tabBar": {
+    "custom": true,
     "color": "#c9cdd4",
-    "selectedColor": "#667eea",
+    "selectedColor": "#4338ca",
     "backgroundColor": "#ffffff",
     "borderStyle": "white",
     "list": [

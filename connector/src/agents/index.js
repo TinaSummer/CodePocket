@@ -257,6 +257,19 @@ function handleRest(method, p, body, query = {}) {
   }
 
   if (zcode.isZcodeSession(id)) {
+    // The session's queue, acted on from the phone. Both are commands ZCode
+    // takes only against the state of the session as it is right now
+    // (zcodeLive.queueCommand); its answer is the response, a refusal says why
+    const sendNow = /^queue\/([^/]{1,120})\/send-now$/.exec(action)
+    if (sendNow || action === 'queue/resume') {
+      if (method !== 'POST') return err(405, 'method not allowed')
+      if (sendNow && !zcodeStore.isQueued(id, sendNow[1])) return err(404, '这条消息已不在排队中')
+      if (!sendNow && zcodeStore.queuedIds(id).length === 0) return err(404, '没有排队中的消息')
+      const run = sendNow ? zcodeLive.sendQueuedNow(id, sendNow[1]) : zcodeLive.resumeQueue(id)
+      return run
+        .then(r => ok(r))
+        .catch(e => err(Number.isInteger(e.status) ? e.status : 502, e.message))
+    }
     switch (action) {
       case '': return method === 'GET' ? ok(zcodeDetail(id)) : err(405, 'method not allowed')
       case 'messages':
@@ -280,7 +293,11 @@ function handleRest(method, p, body, query = {}) {
           const { native, inbox } = uploads.splitInbox(attachments)
           const text = uploads.textWithNote(id, body && body.text, inbox)
           if (!text && native.length === 0) return err(400, 'text is required')
-          return zcodeLive.sendMessage(id, text, native)
+          // How to take it while an answer is running (queue / startNow / guide);
+          // left out, the desktop decides
+          const delivery = body && body.delivery !== undefined ? String(body.delivery) : ''
+          if (delivery && zcodeLive.DELIVERIES.indexOf(delivery) < 0) return err(400, 'delivery 只能是 queue、startNow 或 guide')
+          return zcodeLive.sendMessage(id, text, native, delivery)
             .then(r => ok(r))
             .catch(e => err(Number.isInteger(e.status) ? e.status : 502, e.message))
         }

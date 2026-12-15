@@ -874,13 +874,14 @@ async function forwardToHub(requestId, method, p, body) {
     let data = await res.json().catch(() => ({}))
     let status = res.status
     // The hub reads files only inside the session's working directory. A
-    // file kept elsewhere under home (Desktop, Downloads…) is served by the
-    // connector instead, under the 电脑文件 page's boundary — and when the
-    // connector refuses too, its reason is the precise one (missing, hidden,
-    // too large) where the hub only knows "outside the working directory".
+    // file kept elsewhere under home (Desktop, Downloads, a dot-folder the
+    // agent wrote into…) is served by the connector instead — as a preview
+    // (computerFiles.previewRead: home is the line, hidden is forgiven),
+    // not through the 电脑文件 browser's stricter rule. When the connector
+    // refuses too, its reason is the precise one (missing, too large).
     if (method === 'GET' && !res.ok && /^\/api\/sessions\/[^/]+\/file$/.test(pathOnly) &&
         /outside the working directory/i.test(String(data && data.error))) {
-      const local = await agents.handleFs('GET', '/api/fs/read', { path: new URLSearchParams(p.split('?')[1] || '').get('path') })
+      const local = await agents.handleFs('GET', '/api/fs/preview', { path: new URLSearchParams(p.split('?')[1] || '').get('path') })
       data = local.data; status = local.status
     }
     const outData = (method === 'GET' && status === 200 && /^\/api\/sessions\/[^/]+\/messages$/.test(pathOnly) && !p.includes('full=1'))
@@ -1214,10 +1215,18 @@ async function handleResumeSession(requestId, sessionId) {
   log(`[DEBUG:resume] === START resume-session ===`)
   log(`[DEBUG:resume] requestId=${requestId}, sessionId=${sessionId}`)
 
-  // Agent-namespaced sessions are persistent (codex rollout / zcode desktop /
-  // deva desktop) — "resume" is a no-op that returns the same id; the chat page
-  // opens directly.
-  if (typeof sessionId === 'string' && ['codex:', 'zcode:', 'deva:'].some(p => sessionId.startsWith(p))) {
+  if (typeof sessionId === 'string' && sessionId.startsWith('codex:')) {
+    try {
+      const codexLive = require('../src/agents/codexLive')
+      await codexLive.resumeSession(sessionId)
+      sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId })
+    } catch (error) {
+      sendToRelay({ type: 'resume-session-result', requestId, success: false, error: error.message })
+    }
+    return
+  }
+
+  if (typeof sessionId === 'string' && ['zcode:', 'deva:'].some(p => sessionId.startsWith(p))) {
     sendToRelay({ type: 'resume-session-result', requestId, success: true, sessionId })
     return
   }

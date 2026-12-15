@@ -553,12 +553,15 @@ function getMessages(sessionId, params = {}) {
   return restRequest('GET', `/api/sessions/${sessionId}/messages?${qs}`)
 }
 
-async function sendMessage(sessionId, text, attachments, localId) {
+async function sendMessage(sessionId, text, attachments, localId, delivery) {
   // Callers pass their own localId so the optimistic bubble can be matched
   // against the hub's echo (the hub returns localId on the stored message)
   localId = localId || `wx_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  // `delivery` is how an agent that takes the choice should take the message
+  // while it is answering (SEND_MODES); left out, the agent decides
+  const body = delivery ? { text, localId, attachments, delivery } : { text, localId, attachments }
   try {
-    return await restRequest('POST', `/api/sessions/${sessionId}/messages`, { text, localId, attachments })
+    return await restRequest('POST', `/api/sessions/${sessionId}/messages`, body)
   } catch (err) {
     // A pair-error pause is deliberate: nothing to heal, nothing to retry
     if (err.paused) throw err
@@ -570,7 +573,7 @@ async function sendMessage(sessionId, text, attachments, localId) {
     // link from being rebuilt for nothing)
     if (err.message === 'Request timeout' && !isStopped()) _reopenSocket()
     await new Promise(r => setTimeout(r, 1200))
-    return restRequest('POST', `/api/sessions/${sessionId}/messages`, { text, localId, attachments })
+    return restRequest('POST', `/api/sessions/${sessionId}/messages`, body)
   }
 }
 
@@ -639,6 +642,20 @@ async function setPermissionMode(sessionId, mode) {
 
 async function abortSession(sessionId) {
   return restRequest('POST', `/api/sessions/${sessionId}/abort`)
+}
+
+// A ZCode session's queue. Each goes through the connector to a command
+// ZCode takes only against the state of the session as it is right now;
+// one it did not take comes back as an error that says why.
+
+/** Deliver one waiting message now: it cuts the answer that is running short. */
+async function sendQueuedNow(sessionId, queueItemId) {
+  return restRequest('POST', `/api/sessions/${sessionId}/queue/${encodeURIComponent(queueItemId)}/send-now`)
+}
+
+/** Let a queue that a stop put on hold run again. */
+async function resumeQueue(sessionId) {
+  return restRequest('POST', `/api/sessions/${sessionId}/queue/resume`)
 }
 
 async function archiveSession(sessionId) {
@@ -752,6 +769,8 @@ module.exports = {
   denyPermission,
   setPermissionMode,
   abortSession,
+  sendQueuedNow,
+  resumeQueue,
   archiveSession,
   deleteSession,
   resumeSession,

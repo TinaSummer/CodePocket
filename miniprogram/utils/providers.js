@@ -13,11 +13,13 @@
 
 const PROVIDERS = {
   claude: { key: 'claude', label: 'Claude', badgeClass: 'badge-agent' },
-  codex:  { key: 'codex',  label: 'Codex',  badgeClass: 'badge-codex' },
   // persistent: the session lives in a store, not a terminal process — idle
-  // only means no turn is running, and "resume" just reopens the same session
-  zcode:  { key: 'zcode',  label: 'ZCode',  badgeClass: 'badge-zcode', persistent: true },
-  deva:   { key: 'deva',   label: 'Deva',   badgeClass: 'badge-deva', persistent: true },
+  // only means no turn is running. Sending can open the existing session.
+  // deletable: false: the connector has no delete to call for it, so 「删除」
+  // on the phone only hides the session there (utils/hidden-sessions).
+  codex:  { key: 'codex',  label: 'Codex',  badgeClass: 'badge-codex', persistent: true, deletable: false },
+  zcode:  { key: 'zcode',  label: 'ZCode',  badgeClass: 'badge-zcode', persistent: true, deletable: false },
+  deva:   { key: 'deva',   label: 'Deva',   badgeClass: 'badge-deva', persistent: true, deletable: false },
   dsh:    { key: 'dsh',    label: 'DSH',    badgeClass: 'badge-dsh' },
 }
 
@@ -27,7 +29,20 @@ const DEFAULT_CAPS = {
   send: true, stop: true, resume: true, approve: true,
   question: true, attachments: true, permissionMode: true,
   queue: true, compact: true, share: true, spawn: true,
+  // The one that is off until the session says on: how a message sent
+  // while the agent answers is taken (SEND_MODES) is the agent's own to offer
+  sendNow: false,
 }
+
+// How a message sent while the agent answers is taken — the choice the phone
+// offers for a session with `sendNow`. ZCode's three, under its names: the
+// message waits for the answer (queue), cuts it short and goes now (startNow),
+// or steers the answer without stopping it (guide).
+const SEND_MODES = [
+  { key: 'queue', label: '排队', item: '加入队列（等当前回答结束）' },
+  { key: 'startNow', label: '立即发送', item: '立即发送（会中断当前回答）' },
+  { key: 'guide', label: '引导', item: '引导当前任务（不中断）' },
+]
 
 /**
  * Resolve the provider of a session object (list row or detail).
@@ -36,7 +51,7 @@ const DEFAULT_CAPS = {
 function providerOf(session) {
   if (!session) return PROVIDERS.claude
   const meta = session.metadata || {}
-  const key = meta.provider || session.provider || meta.flavor
+  const key = meta.provider || session.provider || meta.flavor || String(session.id || '').split(':')[0]
   return PROVIDERS[key] || PROVIDERS.claude
 }
 
@@ -116,6 +131,7 @@ function getCachedProviders() { return _cached }
 module.exports = {
   PROVIDERS,
   DEFAULT_CAPS,
+  SEND_MODES,
   providerOf,
   capsOf,
   KIND_LABELS,

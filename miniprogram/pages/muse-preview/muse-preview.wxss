@@ -1,0 +1,12 @@
+/* 静态预览页：直接复用 chat.wxss 的缪斯块（@import），这里只放页面级补充 */
+@import "../chat/chat.wxss";
+
+/* 导航栏下的页面底色与缪斯一致 */
+page {
+  background: #fafafa;
+}
+
+/* ── 按压态（缪斯块里只给了 perm-option:active，补 hover-class 用） ── */
+.chat-page.card-mode.muse .perm-option-hover {
+  background: rgba(0, 0, 0, 0.04);
+}

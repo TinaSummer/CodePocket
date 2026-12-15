@@ -1,0 +1,9 @@
+<view class="glass-tabs {{muse ? 'muse' : ''}}">
+  <view wx:for="{{tabs}}" wx:key="id"
+    class="glass-tab {{activePage === item.id ? 'selected' : ''}}"
+    data-page="{{item.id}}" bindtap="switchTab" aria-role="tab"
+    aria-selected="{{activePage === item.id}}">
+    <image class="tab-icon" src="{{muse ? (activePage === item.id ? item.iconLight : item.iconDark) : item.icon}}" mode="aspectFit" />
+    <text>{{item.label}}</text>
+  </view>
+</view>

@@ -1,7 +1,7 @@
 .modal-mask {
   position: fixed;
   top: 0; left: 0; right: 0; bottom: 0;
-  background: rgba(0, 0, 0, 0.5);
+  background: rgba(0, 0, 0, 0.35);
   z-index: 1000;
   display: flex;
   align-items: center;
@@ -11,7 +11,7 @@
 .modal-dialog {
   width: 600rpx;
   background: #fff;
-  border-radius: 24rpx;
+  border-radius: 30rpx;
   overflow: hidden;
 }
 
@@ -22,7 +22,7 @@
 .modal-title {
   font-size: 34rpx;
   font-weight: 600;
-  color: #1a1a1a;
+  color: #111112;
 }
 
 .modal-body {
@@ -37,14 +37,14 @@
 
 .modal-label {
   font-size: 28rpx;
-  color: #999;
+  color: #8a8a8e;
   min-width: 120rpx;
   flex-shrink: 0;
 }
 
 .modal-value {
   font-size: 28rpx;
-  color: #333;
+  color: #111112;
   flex: 1;
   word-break: break-all;
 }
@@ -57,7 +57,7 @@
 
 .modal-actions {
   display: flex;
-  border-top: 1rpx solid #eee;
+  border-top: 1rpx solid #ececec;
 }
 
 .modal-btn {
@@ -68,12 +68,12 @@
 }
 
 .modal-btn-cancel {
-  color: #666;
-  border-right: 1rpx solid #eee;
+  color: #111112;
+  border-right: 1rpx solid #ececec;
 }
 
 .modal-btn-confirm {
-  color: #667eea;
+  color: #0064d4;
   font-weight: 600;
 }
 
@@ -83,5 +83,5 @@
 
 .hint-text {
   font-size: 24rpx;
-  color: #f90;
+  color: #ff9f0a;
 }

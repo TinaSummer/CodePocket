@@ -8,7 +8,8 @@ Page({
     command: '',
     error: '',
     showTroubleshoot: false,
-    showGuide: false,
+    // 首次进来默认展开「详细用法」；看过一次就记着，下次收起
+    showGuide: !wx.getStorageSync('setup_guide_seen'),
     relayKey: '',
     relayUrlDisplay: '',
   },
@@ -16,6 +17,17 @@ Page({
   onLoad() {
     const key = wx.getStorageSync('relay_key')
     this._loadRelayUrlDisplay()
+    // 已经配对成功过（本地有会话缓存）的人进这页，是回来看教程的：不要再跑一遍
+    // 配对流程（否则一连上就被 switchTab 弹走，教程看不了）。给他们「已配对」态。
+    let everPaired = false
+    try {
+      const cached = wx.getStorageSync('sessions_cache')
+      everPaired = !!(cached && Array.isArray(cached.sessions) && cached.sessions.length > 0)
+    } catch (e) {}
+    if (key && everPaired) {
+      this.setData({ key, relayKey: key, step: 'paired', showGuide: true })
+      return
+    }
     if (key) {
       this.setData({ key, relayKey: key, step: 'show_command' })
       this.buildCommand(key)
@@ -23,6 +35,10 @@ Page({
     } else {
       this.register()
     }
+  },
+
+  onBackToSessions() {
+    wx.switchTab({ url: '/pages/index/index' })
   },
 
   _loadRelayUrlDisplay() {
@@ -203,8 +219,20 @@ Page({
     })
   },
 
+  onCopyStatus() { this._copyCmd('codepocket status') },
+  onCopyStop() { this._copyCmd('codepocket stop') },
+  onCopyLogs() { this._copyCmd('codepocket logs') },
+  _copyCmd(cmd) {
+    wx.setClipboardData({
+      data: cmd,
+      success: () => wx.showToast({ title: '已复制', icon: 'success' }),
+    })
+  },
+
   onToggleGuide() {
-    this.setData({ showGuide: !this.data.showGuide })
+    const showGuide = !this.data.showGuide
+    this.setData({ showGuide })
+    try { wx.setStorageSync('setup_guide_seen', '1') } catch (e) {}
   },
 
   onCopyGithub() {

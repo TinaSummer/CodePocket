@@ -562,7 +562,17 @@ function sessionDirectory(sessionIdStr) {
   if (!isDevaSession(sessionIdStr)) return null
   const entry = loadEntry(rawId(sessionIdStr))
   const d = entry && entry.s
-  return (d && typeof d.focusRoot === 'string' && d.focusRoot) || null
+  const root = (d && typeof d.focusRoot === 'string' && d.focusRoot) || null
+  if (root) return root
+  // An agent-role chat (a 小码酱, no project mounted) has no focusRoot; its
+  // working directory is the agent's own folder — the path every relative
+  // path in its tool inputs is against
+  const persona = d && typeof d.personaId === 'string' ? d.personaId : ''
+  if (persona && /^[A-Za-z0-9_-]{1,64}$/.test(persona)) {
+    const dir = path.join(os.homedir(), 'Deva', 'Agents', persona)
+    try { if (fs.statSync(dir).isDirectory()) return dir } catch {}
+  }
+  return null
 }
 
 function refuse(status, message) {

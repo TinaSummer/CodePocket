@@ -143,15 +143,36 @@ async function previewRead(requested) {
  * most MAX_EXISTS; anything malformed, missing or not a file is false. Only
  * existence is reported, so no boundary applies beyond that.
  */
-async function exists(raw) {
+// Set by agents/index.js once the stores are loaded: sessionId → working
+// directory, so a relative path in an existence check is resolved against the
+// session's folder — the same rule the stores' readFile follows. Without it a
+// relative path ("poster/x.png" from a Deva write_file) is resolved against
+// the daemon's cwd, never found, and the phone drops the card for good.
+let directoryOf = () => ''
+function setDirectoryResolver(fn) { directoryOf = fn || (() => '') }
+
+/**
+ * The absolute path behind a phone-supplied one, for an existence check only:
+ * ~/… is expanded; a relative path is against `cwd` when one is known, else
+ * against the daemon's cwd (where it will simply not be found). No boundary
+ * applies — only "is there a file here" is answered.
+ */
+function resolveForExists(requested, cwd) {
+  const expanded = requested.trim().replace(/^~(?=$|[\\/])/, os.homedir())
+  if (path.isAbsolute(expanded)) return path.resolve(expanded)
+  return path.resolve(cwd || process.cwd(), expanded)
+}
+
+async function exists(raw, sessionId) {
   let list
   try { list = JSON.parse(raw) } catch { throw refuse(400, 'paths should be a JSON array') }
   if (!Array.isArray(list)) throw refuse(400, 'paths should be a JSON array')
+  const cwd = sessionId ? directoryOf(sessionId) : ''
   const files = {}
   for (const p of list.slice(0, MAX_EXISTS)) {
     if (typeof p !== 'string' || !p.trim()) continue
     try {
-      const real = fs.realpathSync(path.resolve(p.trim().replace(/^~(?=$|[\\/])/, os.homedir())))
+      const real = fs.realpathSync(resolveForExists(p, cwd))
       files[p] = fs.statSync(real).isFile()
     } catch { files[p] = false }
   }
@@ -168,7 +189,7 @@ function handle(method, p, query = {}) {
   if (!route) return null
   if (method !== 'GET') return Promise.resolve({ status: 405, data: { error: 'method not allowed' } })
   const arg = p === '/api/fs/exists' ? query.paths : query.path
-  return route(arg)
+  return route(arg, query.session)
     .then(data => ({ status: 200, data: (p === '/api/fs/read' || p === '/api/fs/preview') ? { success: true, data } : data }))
     .catch(e => ({ status: e.status || 500, data: { error: e.message } }))
 }
@@ -180,6 +201,7 @@ module.exports = {
   previewRead,
   exists,
   handle,
+  setDirectoryResolver,
   allowed,   // the boundary on its own, for a reader that resolves paths itself (zcodeStore)
   hidden,
 }

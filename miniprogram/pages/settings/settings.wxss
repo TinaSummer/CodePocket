@@ -41,6 +41,7 @@
 .settings-value { font-size: 26rpx; }
 .settings-value.success { color: #00b42a; font-weight: 500; }
 .settings-value.muted { color: #86909c; }
+.settings-value.warn { color: #ff7d00; font-weight: 500; }
 
 /* ── Style toggle (简洁/精致) ── */
 .style-toggle {
@@ -338,6 +339,7 @@
 .settings-page.muse .settings-value { font-size: 26rpx; color: #111112; }
 .settings-page.muse .settings-value.muted { color: #8a8a8e; }
 .settings-page.muse .settings-value.success { color: #00b42a; }
+.settings-page.muse .settings-value.warn { color: #c9744f; }
 
 /* 简洁 / 精致：两枚胶囊，选中黑实心 */
 .settings-page.muse .style-toggle {

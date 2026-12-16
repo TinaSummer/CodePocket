@@ -149,6 +149,8 @@ const REPORTS_IN_OUTPUT = ['Bash', 'run_command', 'exec']
 // Tools that open a file to look at it — a picture there is one the phone can show too
 const READS_A_FILE = ['Read', 'read_file']
 const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp|bmp|svg|heic|heif)$/i
+// Deva's present_files hands over a whole delivery at once: each file gets a card
+const MAX_PRESENTED = 12
 
 function extractPreviewFilePath(toolName, input, resultDisplay) {
   if (WRITES_FILE_PATH.indexOf(toolName) >= 0) {
@@ -163,7 +165,8 @@ function extractPreviewFilePath(toolName, input, resultDisplay) {
     return IMAGE_FILE.test(String(file)) ? file : ''
   }
   if (toolName === 'present_files') {
-    // Deva handing files to the user: the card opens the first one
+    // Deva handing files to the user: the first is what the tool card's own
+    // 预览 opens (every one of them gets a card — see noteProducedFile)
     const paths = (input && Array.isArray(input.paths)) ? input.paths : []
     const first = paths.find(p => typeof p === 'string' && p)
     return first || ''
@@ -266,6 +269,12 @@ function noteProducedFile(toolBlock) {
   if (!filePath) return
   toolBlock.hasPreviewableFile = true
   toolBlock.previewFilePath = filePath
+  // present_files: a delivery is every path it names, not only the first
+  if (toolBlock.name === 'present_files') {
+    const all = (toolBlock.input && Array.isArray(toolBlock.input.paths) ? toolBlock.input.paths : [])
+      .filter(p => typeof p === 'string' && p).slice(0, MAX_PRESENTED)
+    if (all.length > 1) toolBlock.previewFilePaths = all
+  }
   // Where the name comes from decides whether the chat page cards it:
   //   handled — the tool read or wrote this very file (Write, Edit, Deva's
   //             write_file, a Read of a picture)

@@ -21,6 +21,18 @@ const registry = require('./registry')
 const uploads = require('./uploads')
 const computerFiles = require('./computerFiles')
 
+// A relative path in a file-card existence check is resolved against the
+// session's working directory — the rule every store's readFile already
+// follows, so what the card opens is what the check confirmed
+computerFiles.setDirectoryResolver((sessionId) => {
+  try {
+    if (rollout.isCodexSession(sessionId)) return rollout.sessionDirectory(sessionId) || ''
+    if (deva.isDevaSession(sessionId)) return deva.sessionDirectory(sessionId) || ''
+    if (zcodeStore.isZcodeSession(sessionId)) return zcodeStore.sessionDirectory(sessionId) || ''
+  } catch {}
+  return ''
+})
+
 function ok(data) { return { status: 200, data } }
 function err(status, message) { return { status, data: { error: message } } }
 /** Non-negative integer query param, or null when absent/invalid. */

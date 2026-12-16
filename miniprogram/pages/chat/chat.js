@@ -366,7 +366,7 @@ Page({
       }
     }
     if (!canPatch) {
-      this.setData({ messages: next, ...extraData })
+      this.setData({ messages: next, ...extraData }, () => this._measureViewport())
       return
     }
     const patch = { ...extraData }
@@ -378,7 +378,7 @@ Page({
       }
     }
     if (hasMsgPatch || Object.keys(extraData).length > 0) {
-      this.setData(patch)
+      this.setData(patch, () => this._measureViewport())
     }
   },
 
@@ -443,8 +443,19 @@ Page({
   onScroll(e) {
     const { scrollTop, scrollHeight, deltaY } = e.detail
     this._lastScrollTop = scrollTop
-    const viewportHeight = this._viewportHeight
+    // The cached viewport goes stale: it is measured in onLoad/onShow before
+    // the wallpaper's inline padding-top and the input bar settle (98px off
+    // on device). A stale-but-smaller height fails the at-bottom check by
+    // exactly that much — 「一键到底」lit on a page already at its end.
+    // Whenever the end is within reach but not "reached", trust a fresh
+    // measurement over the cache (one query per such event, not per frame).
+    let viewportHeight = this._viewportHeight
+    if (viewportHeight && scrollHeight - (scrollTop + viewportHeight) < 160 && !(scrollTop + viewportHeight >= scrollHeight - 60)) {
+      this._measureViewport()
+      viewportHeight = this._viewportHeight
+    }
     const atBottom = !!viewportHeight && scrollTop + viewportHeight >= scrollHeight - 60
+    this._lastScroll = { scrollTop, scrollHeight, atBottom, deltaY }   // __probe reads it
 
     // Unpin on ANY upward movement, however slow. bindscroll fires per
     // frame during a drag, so a single event's deltaY is small — the old
@@ -453,9 +464,12 @@ Page({
     // yanked the view back down.
     //  - finger-down drag (deltaY < 0 while _userDragging) → slow scrolls,
     //    even inside the bottom epsilon
-    //  - deltaY < -50 → fast flicks + momentum after the finger lifts
+    //  - deltaY < -50 → fast flicks + momentum after the finger lifts —
+    //    but only from a position that is not the bottom: content growing
+    //    under a parked viewport also reports a large negative deltaY, and
+    //    that is not a gesture (it unpinned the pill on a page at its end)
     const draggingUp = this._userDragging && deltaY !== undefined && deltaY < 0
-    const flickUp = deltaY !== undefined && deltaY < -50
+    const flickUp = deltaY !== undefined && deltaY < -50 && !atBottom
 
     // Outside those gestures, geometry is authoritative (covers any scroll
     // speed and environments where deltaY is undefined) — EXCEPT while our
@@ -577,6 +591,10 @@ Page({
     // Re-measure viewport — keyboard show/hide during previous session
     // invalidates the cached height and misfires near-bottom detection
     this._measureViewport()
+    // Link verdict from the relay (paired / relay-only / off), now and on
+    // every change — the mascot must not outlive a hub that went away
+    relay.onStatus((state) => this._syncMascot(state))
+    this._syncMascot()
     // WeChat invokes onShow immediately after onLoad — don't fire a duplicate
     // 50-message reload on page entry; only reload when returning from background/subpage.
     if (this._skipFirstShowLoad) {
@@ -587,6 +605,8 @@ Page({
   },
 
   onHide() {
+    const relay = require('../../utils/relay')
+    if (relay.linkState) relay.onStatus(null)
     const text = this.data.inputText
     const key = `draft_${this.data.sessionId}`
     if (text) wx.setStorageSync(key, text)
@@ -797,9 +817,12 @@ Page({
         } else if (!isActive && this.data.thinking) {
           this.setData({ thinking: false })
           this._syncMascot()
-          // Turn finished — intermediate blocks hide themselves via the
-          // render condition (!_isProc || processOpen || live); no data
-          // mutation needed here.
+          // Turn finished. Process blocks hide themselves via the render
+          // condition (!_isProc || processOpen): everything but the reply —
+          // tools, thinking, and the earlier narration paragraphs (see
+          // _applyProcessFlags: only the newest narration stays inline, and
+          // once the reply lands even that folds behind 「中间过程」). A toggle
+          // the user opened on purpose stays open.
         }
       }
     } catch (e) {
@@ -1043,10 +1066,21 @@ Page({
   },
 
   /** 玩偶三态：断开(linkDown) > 思考中(thinking) > 空闲；状态文案跟随 */
-  _syncMascot() {
-    const { linkDown, thinking, mascotState } = this.data
-    const next = linkDown ? 'off' : thinking ? 'thinking' : 'idle'
-    const text = linkDown ? (linkDown || '未连接') : thinking ? '思考中…' : '已连接'
+  _syncMascot(linkOverride) {
+    const { thinking, mascotState } = this.data
+    // The link verdict comes from the relay, not from "no error so far": the
+    // mascot used to default to 「已连接」 and only an exception in loadMessages
+    // could flip it, so a hub that went offline while the page sat open (or
+    // before the first poll) kept a green 「已连接」 while settings said otherwise.
+    const relay = require('../../utils/relay')
+    const link = linkOverride || relay.linkState()
+    const linkDown = this.data.linkDown
+    let next, text
+    if (link === 'off') { next = 'off'; text = linkDown || '未连接' }
+    else if (link === 'relay') { next = 'off'; text = 'Hub 未连接' }
+    else if (linkDown) { next = 'off'; text = linkDown }
+    else if (thinking) { next = 'thinking'; text = '思考中…' }
+    else { next = 'idle'; text = '已连接' }
     if (next === mascotState && text === this.data.statusText) return
     this.setData({ mascotState: next, statusText: text })
   },
@@ -1248,6 +1282,11 @@ Page({
           })
         }
         this.setData(patch)
+        // A card that appeared under the reply grew the page below the
+        // viewport; whoever was at the bottom stays at the bottom (the same
+        // rule the user-echo path follows), so the view does not end up a
+        // card's height short of the end with 「一键到底」lit
+        if (this._isNearBottom) this.scrollToBottom(false)
         this._scheduleSaveCache()
       }
       return
@@ -2359,18 +2398,21 @@ Page({
       const files = []
       const seenFiles = {}
       const keepFile = (t) => {
-        const p = t && t.hasPreviewableFile && t.previewFilePath
-        if (!p || seenFiles[p]) return
-        // a path that was only mentioned in some output is no deliverable, and
-        // one already found missing on this page stays away
-        if (t.previewSource === 'mention' || (this._goneFiles && this._goneFiles.has(p))) return
-        const ext = extOf(p)
-        const wanted = MEDIA_EXTS.indexOf(ext) >= 0 || (t.previewSource === 'command' && DOCUMENT_TEXT_EXTS.indexOf(ext) >= 0)
-        if (!wanted) return
-        // claimed only once it is a card: a mere mention must not reserve the
-        // path ahead of the command that actually wrote it
-        seenFiles[p] = true
-        files.push({ path: p, name: p.split('/').pop(), ext: ext.toUpperCase() || 'FILE' })
+        const list = (t && t.previewFilePaths && t.previewFilePaths.length) ? t.previewFilePaths
+          : (t && t.hasPreviewableFile && t.previewFilePath) ? [t.previewFilePath] : []
+        for (const p of list) {
+          if (!p || seenFiles[p]) continue
+          // a path that was only mentioned in some output is no deliverable, and
+          // one already found missing on this page stays away
+          if (t.previewSource === 'mention' || (this._goneFiles && this._goneFiles.has(p))) continue
+          const ext = extOf(p)
+          const wanted = MEDIA_EXTS.indexOf(ext) >= 0 || (t.previewSource === 'command' && DOCUMENT_TEXT_EXTS.indexOf(ext) >= 0)
+          if (!wanted) continue
+          // claimed only once it is a card: a mere mention must not reserve the
+          // path ahead of the command that actually wrote it
+          seenFiles[p] = true
+          files.push({ path: p, name: p.split('/').pop(), ext: ext.toUpperCase() || 'FILE' })
+        }
       }
       msg.blocks.forEach((b) => {
         keepFile(b)
@@ -2378,7 +2420,13 @@ Page({
       })
       msg.blocks.forEach((b, i) => {
         b._isProc = b.type !== 'text' && b.type !== 'permission'
+        // Narration between tools is process too — only the newest paragraph
+        // (lastTextIdx) stays inline while the turn is live, so a long run
+        // shows one rolling line instead of piling every one up; once the
+        // reply lands it is that reply, and everything before folds behind
+        // 「中间过程」. Expanded, all paragraphs show in order.
         b._isInterText = b.type === 'text' && i !== lastTextIdx
+        if (b._isInterText) b._isProc = true
         b._isLatestThinking = b.type === 'thinking' && i === lastThinkingIdx
         if (b.type === 'tool-group' && Array.isArray(b.tools)) {
           const total = b.tools.length
@@ -2430,11 +2478,17 @@ Page({
     // asked once per load: a slow link must not pile up the same question
     for (const p of unknown) this._fileKnown.set(p, true)
     const relay = require('../../utils/relay')
-    relay.computerFilesExist(unknown)
+    relay.computerFilesExist(unknown, this.data.sessionId)
       .then((res) => {
         const files = (res && res.files) || {}
         const gone = unknown.filter(p => files[p] === false)
         for (const p of unknown) this._fileKnown.set(p, files[p] !== false)
+        // The cards were on the page before this answer (built from the tool
+        // cards on load); a confirmed one may have landed after the page's
+        // own scrollToBottom, growing it below the fold — whoever was at the
+        // bottom is taken along, else the view sits a card short of the end
+        // with 「一键到底」lit for a page nobody scrolled away from
+        if (this._isNearBottom && !gone.length) this.scrollToBottom(false)
         if (!gone.length) return
         if (!this._goneFiles) this._goneFiles = new Set()
         for (const p of gone) this._goneFiles.add(p)
@@ -2468,7 +2522,35 @@ Page({
       .exec()
   },
 
+  // Diagnostics for the automator (dev only; harmless in production)
+  async __probe(scrollTo) {
+    if (typeof scrollTo === 'number') {
+      this.setData({ anchorScrollTop: scrollTo })
+      await new Promise((r) => setTimeout(r, 900))
+    }
+    const rect = await new Promise((resolve) => {
+      wx.createSelectorQuery().select('.chat-messages').boundingClientRect(resolve).exec()
+    })
+    const last = this._lastScroll || null
+    const relay = require('../../utils/relay')
+    return { viewportCached: this._viewportHeight, rectH: rect && rect.height, isNearBottom: this._isNearBottom, showJump: this.data.showJumpBottom, lastScroll: last, msgs: (this.data.messages || []).length,
+      linkState: relay.linkState(), mascotState: this.data.mascotState, statusText: this.data.statusText }
+  },
+
+  // Diagnostics: run the mascot verdict for a given link state and read it back
+  __syncMascotProbe(link) {
+    this._syncMascot(link)
+    return { mascotState: this.data.mascotState, statusText: this.data.statusText }
+  },
+
   onTapJumpBottom() {
+    // Tapping 「一键到底」is an explicit "take me to the end": pin right
+    // away, then glide. scroll-into-view is a no-op when the anchor is
+    // already on screen (content grew under a parked viewport and left the
+    // pill lit on a page at its end) — the pin is what clears it in that
+    // case; the next scroll event re-judges from live geometry either way.
+    this._isNearBottom = true
+    if (this.data.showJumpBottom) this.setData({ showJumpBottom: false })
     this.scrollToBottom(true)
   },
 

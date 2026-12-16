@@ -29,6 +29,7 @@ Page({
 
   data: {
     connected: false,
+    linkRelayOnly: false,
     version: 'v2.7.7',
     wallpaperName: '缪斯',
     showWallpaperPicker: false,
@@ -52,7 +53,7 @@ Page({
   onShow() {
     const tabBar = this.getTabBar && this.getTabBar()
     if (tabBar) tabBar.setData({ activePage: 'settings', muse: theme.isMuse() })
-    this.setData({ connected: relay.isConnected(), cardMode: theme.readCardStyle() })
+    this.setData({ connected: relay.isReady(), linkRelayOnly: relay.linkState() === 'relay', cardMode: theme.readCardStyle() })
     this.setData({ hiddenCount: hiddenSessions.count() })
     this._loadWallpaperName()
     this._checkAdmin()

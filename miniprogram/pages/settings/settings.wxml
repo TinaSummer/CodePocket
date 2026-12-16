@@ -12,7 +12,7 @@ module.exports.formatDate = formatDate
     <view class="settings-row">
       <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/link.svg' : '/assets/icons/arrow-right-green.png'}}" mode="aspectFit"/></view>
       <text class="settings-label">连接状态</text>
-      <text class="settings-value {{connected ? 'success' : 'muted'}}">{{connected ? '已连接' : '未连接'}}</text>
+      <text class="settings-value {{connected ? 'success' : (linkRelayOnly ? 'warn' : 'muted')}}">{{connected ? '已连接' : (linkRelayOnly ? 'Hub 未连接' : '未连接')}}</text>
     </view>
     <view class="settings-row">
       <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/computer.svg' : '/assets/icons/computer-blue.png'}}" mode="aspectFit"/></view>

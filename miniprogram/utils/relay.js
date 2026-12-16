@@ -38,6 +38,11 @@ const REPAIR_INTERVAL = 20000
 const PAIR_DEBOUNCE = 2000
 const pendingQueue = []
 let onPhoneActionCallback = null
+// Pages that show a link indicator (the chat mascot) subscribe here; fired
+// whenever the paired / relay-only / offline verdict below changes, so they
+// never show 「已连接」 on a default that nobody re-checked.
+let onStatusCallback = null
+let lastLinkState = null
 let pingInterval = null
 let probeTimer = null
 let repairTimer = null
@@ -74,6 +79,29 @@ function getHttpUrl() {
 }
 
 function isStopped() { return Date.now() < stoppedUntil }
+
+/**
+ * The verdict a link indicator should show:
+ *   'paired' — relay socket up and the hub answered the pair (requests go through)
+ *   'relay'  — socket up, hub not answering (hub_offline / budget spent): the
+ *              app is reachable but the computer is not
+ *   'off'    — no socket
+ * isConnected() alone says "relay" for the middle case; settings and the
+ * mascot used to disagree on exactly that.
+ */
+function linkState() {
+  if (!isConnected) return 'off'
+  return isPaired ? 'paired' : 'relay'
+}
+
+// Called after every isConnected/isPaired change (and after a pair reply):
+// compares to the last notified verdict, so pages get one event per change.
+function notifyStatus() {
+  const s = linkState()
+  if (s === lastLinkState) return
+  lastLinkState = s
+  if (onStatusCallback) { try { onStatusCallback(s) } catch {} }
+}
 
 /**
  * Rejection for a request made during a pair-error pause (rate limit, invalid
@@ -165,7 +193,10 @@ function _connect(onEvent, onConnected) {
     // budget ran out): re-pair instead of returning silently, or the app stays
     // stuck until it is relaunched.
     if (!isPaired) sendPairFrame()
-    if (onConnectedCallback) onConnectedCallback()
+    // Only a paired link is "connected" to a page: a relay-only socket would
+    // otherwise flip the mascot to 「已连接」 the moment the chat page opens
+    if (onConnectedCallback && isPaired) onConnectedCallback()
+    notifyStatus()
     return
   }
   // Handshake already in flight (app.onLaunch connected on cold start) —
@@ -190,6 +221,7 @@ function _reopenSocket() {
   isConnected = false
   isPaired = false
   socketOpening = false
+  notifyStatus()
   _openSocket()
 }
 
@@ -237,6 +269,7 @@ function _openSocket() {
 
   isConnected = false
   isPaired = false
+  notifyStatus()
   const url = getRelayUrl()
 
   // Close existing socket safely
@@ -260,6 +293,7 @@ function _openSocket() {
     if (gen !== connectGeneration) return  // Stale handler
     socketOpening = false
     isConnected = true
+    notifyStatus()  // 'relay' until the pair reply turns it 'paired'
     lastPongAt = Date.now()
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
@@ -288,6 +322,7 @@ function _openSocket() {
         isConnected = false
         isPaired = false
         socketOpening = false
+        notifyStatus()
         try { socketTask.close({ fail() {} }) } catch {}
         socketTask = null
         scheduleReconnect()
@@ -310,6 +345,7 @@ function _openSocket() {
       // Auto-save tokens from pairing and flush queued business requests
       if (msg.type === 'paired') {
         isPaired = true
+        notifyStatus()
         wx.setStorageSync('client_token', msg.clientToken || '')
         wx.setStorageSync('session_token', msg.sessionToken || '')
         reconnectAttempts = 0  // Reset only on successful pair
@@ -320,6 +356,7 @@ function _openSocket() {
       }
       if (msg.type === 'pair-error') {
         isPaired = false
+        notifyStatus()
         const code = msg.code || 'unknown'
         const shouldStop = (code === 'rate_limited' || code === 'invalid_key')
         // Only a rate_limited reply means "rate limited": whatever came before
@@ -346,6 +383,7 @@ function _openSocket() {
           wx.removeStorageSync('session_token')
           if (reconnectAttempts < MAX_RECONNECT) {
             isConnected = false
+            notifyStatus()
             try { socketTask.close({ fail() {} }) } catch {}
             socketTask = null
             scheduleReconnect()
@@ -376,6 +414,7 @@ function _openSocket() {
     socketOpening = false
     isConnected = false
     isPaired = false
+    notifyStatus()
     clearTimers()
     scheduleReconnect()
   })
@@ -385,6 +424,7 @@ function _openSocket() {
     socketOpening = false
     isConnected = false
     isPaired = false
+    notifyStatus()
     clearTimers()
     scheduleReconnect()
   })
@@ -620,8 +660,11 @@ async function readComputerFile(filePath) {
 }
 
 // Which of these computer paths are files → { files: { path: true | false } }
-async function computerFilesExist(filePaths) {
-  return restRequest('GET', `/api/fs/exists?paths=${encodeURIComponent(JSON.stringify(filePaths || []))}`)
+// `session` lets a relative path ("poster/x.png" from a write_file) be checked
+// against that session's working directory, the same rule readFile follows
+async function computerFilesExist(filePaths, sessionId) {
+  const s = sessionId ? `&session=${encodeURIComponent(sessionId)}` : ''
+  return restRequest('GET', `/api/fs/exists?paths=${encodeURIComponent(JSON.stringify(filePaths || []))}${s}`)
 }
 
 async function getSessionDetail(sessionId) {
@@ -692,6 +735,7 @@ function close() {
   isConnected = false
   isPaired = false
   socketOpening = false
+  notifyStatus()
 }
 
 // Register a new user key via relay POST /register
@@ -779,6 +823,8 @@ module.exports = {
   handleRelayMessage,
   isConnected: () => isConnected,
   isReady: () => isConnected && isPaired,
+  linkState,
+  onStatus(cb) { onStatusCallback = cb || null },
   isRateLimited: () => rateLimited,
   retryPair,
   getHttpUrl,

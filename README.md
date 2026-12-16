@@ -1,64 +1,59 @@
 # CodePocket
 
-你的全能 AI 随身控制台 — 在手机上远程控制 Claude Code。
+把电脑上正在用的 AI 编程助手装进口袋——在微信小程序里接着和 Claude Code、Codex、ZCode、Deva 对话。
 
-微信小程序搜索 **CodePocket** 即可使用。
+微信搜索小程序 **CodePocket**，扫码配对，电脑上不用开任何端口、不用登录、不用手机号。
+
+![CodePocket 能做什么](docs/poster/1-features.png)
 
 ## 功能
 
-- **远程对话** — 手机上发送消息、查看 Markdown 渲染结果、实时流式输出
-- **会话管理** — 查看所有 AI 编程会话，新建/恢复/终止会话
-- **多 Agent** — Codex、ZCode、Deva 的会话也能在小程序里统一查看和操作（需要电脑上装有对应客户端；Deva 需先配对，见 [Connector 说明](connector/README.md#可选deva-桌面端)）
-- **权限审批** — 一键批准/拒绝 Claude 的工具调用请求
-- **YOLO 模式** — 自动批准所有权限请求，无人值守
-- **工具箱** — 日历、Todo、GPS 轨迹、快捷指令、AI 识图
-- **文件预览** — 在线预览 Claude 生成的代码和文件
-- **分享对话** — 一键导出对话记录，生成分享链接
-- **Daemon 模式** — 后台常驻运行，开机自启
-- **自部署 Relay** — 用户可部署自己的 Relay 服务器，用自己的 AppID 运行小程序、填入地址即可使用
+- **接着聊** — 电脑上开到一半的会话，手机上继续发消息，Markdown / 代码块 / 表格原样渲染，实时流式输出
+- **四个 agent 一个入口** — Claude Code、Codex、ZCode、Deva 的会话统一列出、按 agent 一键筛选，点进去就能接着发（需要电脑上装有对应客户端；Deva 见 [Connector 说明](connector/README.md#可选deva-桌面端)）
+- **发图发文件** — 手机相册、文件直接发给 agent；agent 生成的文件以卡片形式出现，点开就能预览（含 Markdown 渲染）
+- **中间过程可折叠** — Read / Edit / Bash 等工具调用默认收成一行「中间过程 · N 步」，点开看每一步
+- **权限审批** — Claude 要动文件、跑命令时手机上一键批准或拒绝；也能开 YOLO 无人值守
+- **随时中断** — 跑偏了立刻停，电脑上的草稿和已输出内容都保留
+- **连接状态一眼看清** — 玩偶变灰就是 Hub 掉了，设置页有三态显示和配对教程入口
+- **自部署 Relay** — 仓库自带一键部署脚本，用自己的 AppID 跑一份小程序，数据只经过自己的服务器
 - **传输安全** — 小程序与 CLI 到 Relay 的连接均为 WSS（TLS）；不做应用层端到端加密，介意数据经过第三方可自部署 Relay
 - **代理支持** — 设置 `CODEPOCKET_USE_PROXY=1` 后走 `HTTPS_PROXY` / `HTTP_PROXY`，公司网络可用
 
 ## 快速开始
 
-### 1. 安装 CLI
+三分钟，四步：
+
+| 步骤 | 电脑 | 手机 |
+|---|---|---|
+| 1 | `npm i -g @tina_summer/codepocket` | — |
+| 2 | `codepocket start`，终端打印 6 位配对码 / 二维码 | — |
+| 3 | — | 微信搜 **CodePocket** → 「设置 → 配对电脑」扫码或手输码 |
+| 4 | 终端出现手机名，回车确认 | 回到会话列表，开聊 |
+
+![支持的 agent 与接入步骤](docs/poster/2-agents.png)
+
+> 配对 Key 只存在你自己的两台设备上，服务器不保存；配对一次长期有效，「重新配对」会作废旧 Key。
+
+### 真实页面
+
+![真实页面演示](docs/poster/3-pages.png)
+
+左：会话列表，顶部按 agent 一键筛选，绿点 = 还在跑。中：对话页，发指令 → 看它干活（中间过程可展开）→ 收结果，文件卡点开预览。右：设置，连接状态、配对教程入口、壁纸与消息风格。
+
+### 命令
 
 ```bash
-npm i -g @tina_summer/codepocket
-```
-
-npm 包已通过 `optionalDependencies` 内置四个平台的 Hub 二进制（macOS arm64/x64、Linux x64、Windows x64），安装时自动选择对应平台，无需额外下载。如需手动更新或修复 Hub，可运行 `codepocket install-hub` 从 GitHub Releases 重新下载。
-
-### 2. 启动
-
-```bash
-codepocket
-```
-
-首次运行会提示输入 Key（在 CodePocket 小程序中获取），之后只需 `codepocket` 一条命令自动连接 + 启动 Claude Code。
-
-```bash
-# 首次带 Key 启动
-codepocket --key YOUR_KEY
-
-# 自定义 Relay 地址（指向你自部署的 Relay；地址随 Key 保存，之后只需 codepocket）
-codepocket --relay wss://your-domain.com/ws --key YOUR_KEY
-
-# 短命令
-cpkt
-```
-
-### 4. Daemon 模式
-
-后台常驻运行，关闭终端不中断：
-
-```bash
-codepocket start              # 后台启动
-codepocket start --key YOUR_KEY  # 带 Key 后台启动
+codepocket start              # 后台启动，首次打印配对码
 codepocket stop               # 停止
 codepocket logs               # 查看日志
 codepocket status             # 查看运行状态
+codepocket install-hub        # 从 GitHub Releases 重装 Hub 二进制
+cpkt                          # 短命令，等于 codepocket
 ```
+
+npm 包通过 `optionalDependencies` 内置四个平台的 Hub 二进制（macOS arm64/x64、Linux x64、Windows x64），安装时自动选择对应平台，无需额外下载。
+
+自部署 Relay 的用户首次需要指定地址：`codepocket start --relay wss://your-domain.com/ws --key YOUR_KEY`，地址随 Key 保存，之后只需 `codepocket start`。
 
 ## 配置
 
@@ -147,12 +142,11 @@ CodePocket/
 
 | 页面 | 说明 |
 |---|---|
-| 对话列表 | 查看、管理所有 AI 会话 |
-| 对话详情 | 消息收发、Markdown 渲染、工具调用卡片、权限审批 |
-| 工具箱 | 日历、Todo、GPS 轨迹、快捷指令、AI 识图 |
-| 地图 | GPS 轨迹回放、标记点、距离/速度统计 |
-| 设置 | 连接状态、壁纸、消息样式、问题排查 |
-| 配对引导 | 首次配对流程，4 步引导 |
+| 会话列表 | 全部 agent 的会话，按 agent 筛选，显示运行状态 |
+| 对话 | 消息收发、Markdown 渲染、中间过程折叠/展开、文件卡预览、权限审批、中止 |
+| 设置 | 连接状态三态、配对教程入口、壁纸、消息风格、问题排查 |
+| 配对 | 首次配对流程：扫电脑上的配对码 / 手输 6 位码 |
+| 电脑文件 | 浏览电脑上的文件夹，发给 agent 或直接预览 |
 
 ## 架构
 

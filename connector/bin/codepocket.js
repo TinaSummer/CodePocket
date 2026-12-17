@@ -1460,8 +1460,9 @@ async function run() {
       console.error('[codepocket] ✗ 无 Key，请在前台运行 codepocket 配置')
       process.exit(1)
     }
-    console.log('[codepocket] 首次使用，请输入 Key')
-    console.log('  在 CodePocket 小程序中获取 Key →')
+    console.log('[codepocket] 首次使用，需要 Key')
+    console.log('  打开 CodePocket 小程序 →「开始配对」，复制它生成的命令到终端运行')
+    console.log('  或者在下面粘贴 Key：')
     relayKey = await new Promise((resolve) => {
       const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
       rl.question('  Key: ', (answer) => {

@@ -213,11 +213,8 @@ function handleRelayMessage(msg: any) {
       if (msg.reconnected) {
         console.log(`\n[✓] 已重新连接\n`)
       } else {
-        console.log(`\n${'═'.repeat(40)}`)
-        console.log(`  微信小程序配对码:  ${msg.code}`)
-        console.log(`${'═'.repeat(40)}\n`)
-        console.log('  打开小程序 → 输入配对码 → 即可连接')
-        console.log('  配对码 10 分钟内有效\n')
+        console.log(`\n[✓] 已注册到中继，等待小程序连接`)
+        console.log('  打开小程序，看到「已连接」即可开始用\n')
       }
       break
     }

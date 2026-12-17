@@ -2,14 +2,14 @@
 
 把电脑上正在用的 AI 编程助手装进口袋——在微信小程序里接着和 Claude Code、Codex、ZCode、Deva 对话。
 
-微信搜索小程序 **CodePocket**，扫码配对，电脑上不用开任何端口、不用登录、不用手机号。
+微信搜索小程序 **CodePocket**，复制一条命令到电脑终端，一次配对；电脑上不用开任何端口、不用登录、不用手机号。
 
 ![CodePocket 能做什么](docs/poster/1-features.png)
 
 ## 功能
 
 - **接着聊** — 电脑上开到一半的会话，手机上继续发消息，Markdown / 代码块 / 表格原样渲染，实时流式输出
-- **四个 agent 一个入口** — Claude Code、Codex、ZCode、Deva 的会话统一列出、按 agent 一键筛选，点进去就能接着发（需要电脑上装有对应客户端；Deva 见 [Connector 说明](connector/README.md#可选deva-桌面端)）
+- **四个 agent 一个入口** — Claude Code、Codex、ZCode、Deva 的会话统一列出、按 agent 一键筛选，点进去就能接着发；电脑上已开着的会话自动出现，也能从手机新建（各 agent 对电脑的要求见[四个 agent 怎么接入](#四个-agent-怎么接入)）
 - **发图发文件** — 手机相册、文件直接发给 agent；agent 生成的文件以卡片形式出现，点开就能预览（含 Markdown 渲染）
 - **中间过程可折叠** — Read / Edit / Bash 等工具调用默认收成一行「中间过程 · N 步」，点开看每一步
 - **权限审批** — Claude 要动文件、跑命令时手机上一键批准或拒绝；也能开 YOLO 无人值守
@@ -21,18 +21,41 @@
 
 ## 快速开始
 
-三分钟，四步：
+三分钟，四步。配对只有这一条命令，Key 由小程序生成（不是账号、不是手机号）：
 
-| 步骤 | 电脑 | 手机 |
+```bash
+npm i -g @tina_summer/codepocket && codepocket --key cpk_xxxx
+```
+
+| 步骤 | 手机 | 电脑 |
 |---|---|---|
-| 1 | `npm i -g @tina_summer/codepocket` | — |
-| 2 | `codepocket start`，终端打印 6 位配对码 / 二维码 | — |
-| 3 | — | 微信搜 **CodePocket** → 「设置 → 配对电脑」扫码或手输码 |
-| 4 | 终端出现手机名，回车确认 | 回到会话列表，开聊 |
+| 1 | 微信搜 **CodePocket** → 「开始配对」，生成一条带 Key 的命令，复制 | — |
+| 2 | — | 把命令粘到终端运行（自动安装 Connector，需 Node.js 18+） |
+| 3 | 等终端连上，自动跳到会话列表 | 显示「微信小程序已连接」 |
+| 4 | 点开一个 agent 会话，开聊 | 以后每次：`codepocket start` |
 
 ![支持的 agent 与接入步骤](docs/poster/2-agents.png)
 
 > 配对 Key 只存在你自己的两台设备上，服务器不保存；配对一次长期有效，「重新配对」会作废旧 Key。
+
+### 四个 agent 怎么接入
+
+配对一次，Claude Code / Codex / ZCode / Deva 四个助手就在同一个入口里。电脑上已经开着的会话会自动出现在手机列表里，顶部 chips 按 agent 一键筛选；想从手机新建会话，各 agent 对电脑的要求不一样：
+
+| Agent | 电脑要装什么 | 从手机新建会话 | 备注 |
+|---|---|---|---|
+| **Claude Code** | `claude` 命令 | 直接新建，选目录 | Hub 在电脑上拉起进程，不用开终端；同一目录的会话自动归到一起；工具调用可在手机上审批 |
+| **Codex** | `codex` 命令（`npm i -g @openai/codex`） | 直接新建，选目录 | 走 Codex 的 app-server，不用开桌面端；历史读 `~/.codex/sessions`，没装 codex 也能看旧会话（只读）；会话被终端里的 Codex 占用时手机会提示并保留草稿 |
+| **ZCode（GLM）** | ZCode 桌面端，并打开它的「远控」 | 让桌面端代建 | 桌面端必须开着；用的是 ZCode 当前激活的工作区，手机选的目录只作参考；回答中还能「排队 / 立即发送 / 引导」 |
+| **Deva** | [Deva](https://github.com/sqfcyily/deva) 桌面端 ≥ 0.1.16 | 直接新建，可选角色 | 需多配对一次（见下）；角色列表读自 Deva，目录以角色自己的设置为准 |
+
+Deva 多一步配对（只需一次，链接 10 分钟内有效）：Deva 里「手机」面板 → 右上「+」添加「Deva 手机版」→ 二维码上方选「局域网」→「复制链接」，然后终端运行：
+
+```bash
+codepocket deva-pair <粘贴链接>
+```
+
+之后 `codepocket` 后台服务自动连接 Deva（打开 Deva 后约一分钟内连上）。没配对时 Deva 会话只读。其他细节和限制见 [Connector 说明](connector/README.md#可选deva-桌面端)。
 
 ### 真实页面
 
@@ -43,17 +66,21 @@
 ### 命令
 
 ```bash
-codepocket start              # 后台启动，首次打印配对码
+codepocket start              # 后台启动，用已保存的 Key 连接
+codepocket --key cpk_xxxx     # 首次配对：小程序生成的命令里带这个
 codepocket stop               # 停止
 codepocket logs               # 查看日志
 codepocket status             # 查看运行状态
+codepocket deva-pair <链接>    # 配对 Deva 桌面端（只需一次）
+codepocket deva-status        # 查看 Deva 配对状态
+codepocket deva-unpair        # 解除 Deva 配对
 codepocket install-hub        # 从 GitHub Releases 重装 Hub 二进制
 cpkt                          # 短命令，等于 codepocket
 ```
 
 npm 包通过 `optionalDependencies` 内置四个平台的 Hub 二进制（macOS arm64/x64、Linux x64、Windows x64），安装时自动选择对应平台，无需额外下载。
 
-自部署 Relay 的用户首次需要指定地址：`codepocket start --relay wss://your-domain.com/ws --key YOUR_KEY`，地址随 Key 保存，之后只需 `codepocket start`。
+自部署 Relay 的用户在小程序「开始配对」前先填自己的 Relay 地址（设置页），生成的命令会自动带 `--relay wss://your-domain.com/ws`；地址随 Key 保存，之后只需 `codepocket start`。
 
 ## 配置
 
@@ -145,7 +172,7 @@ CodePocket/
 | 会话列表 | 全部 agent 的会话，按 agent 筛选，显示运行状态 |
 | 对话 | 消息收发、Markdown 渲染、中间过程折叠/展开、文件卡预览、权限审批、中止 |
 | 设置 | 连接状态三态、配对教程入口、壁纸、消息风格、问题排查 |
-| 配对 | 首次配对流程：扫电脑上的配对码 / 手输 6 位码 |
+| 配对 | 首次配对流程：生成带 Key 的命令，复制到电脑终端运行；已配对后显示「回到会话」和「重新配对」 |
 | 电脑文件 | 浏览电脑上的文件夹，发给 agent 或直接预览 |
 
 ## 架构
@@ -159,10 +186,10 @@ CodePocket/
       ↕  HTTP/SSE
   Hub (cpkt-hub)
       ↕
-  Claude Code
+  Claude Code · Codex · ZCode · Deva
 ```
 
-Relay 是纯转发中间人，负责路由消息。CLI 和小程序通过 Relay 建立双向通信。
+Relay 是纯转发中间人，负责路由消息。CLI 和小程序通过 Relay 建立双向通信。Hub 对四个 agent 的接法不同：Claude Code 和 Codex 由 Hub 直接拉起进程（Codex 走 `codex app-server`）；ZCode、Deva 是让各自的桌面端代为执行，Hub 只做转发。
 
 ## 安全
 

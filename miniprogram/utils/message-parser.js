@@ -337,6 +337,8 @@ function createParser() {
 
         if (name === 'AskUserQuestion' || name === 'ask_user_question') {
           if (_submittedQuestions.has(toolId)) continue
+          const rawQuestions = (isObject(block.input) && Array.isArray(block.input.questions))
+            ? block.input.questions : []
           const permBlock = {
             type: 'permission',
             requestId: null,
@@ -345,8 +347,10 @@ function createParser() {
             input: block.input,
             kind: 'question',
             kindLabel: kindLabel('question'),
-            questions: (isObject(block.input) && Array.isArray(block.input.questions))
-              ? block.input.questions : [],
+            // mark option-less questions so the card renders an input, not a pick list
+            questions: rawQuestions.map(q => (isObject(q) && Array.isArray(q.options) && q.options.length === 0)
+              ? { ...q, freeText: true }
+              : q),
             selectedAnswers: {},
           }
           blocks.push(permBlock)

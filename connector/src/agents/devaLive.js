@@ -663,16 +663,17 @@ function requestOf(key, p) {
       const questions = (Array.isArray(v.questions) ? v.questions : []).map(q => ({
         question: String(q && q.question || ''),
         options: (Array.isArray(q && q.options) ? q.options : []).map(o => ({ label: String(o && o.label || ''), description: String(o && o.description || '') })),
+        // Deva's ask_user lets a question have no options: it wants free text
+        // (`q<i>_text` on the way back). The phone's card gets an input for it.
+        ...(Array.isArray(q && q.options) && q.options.length === 0 ? { freeText: true } : {}),
+        ...(q && q.required === false ? { required: false } : {}),
       }))
-      // The phone's card picks options; a question that wants free text has to
-      // be answered on the desktop or in Deva's own phone page.
-      const pickable = questions.length > 0 && questions.every(q => q.options.length > 0)
       return {
         ...base,
         tool: 'ask_user',
         kind: 'question',
-        questions: pickable ? questions : [],
-        arguments: pickable ? '' : `${questions.map(q => q.question).join('\n')}\n\n（这道题需要输入文字，请在电脑上或 Deva 手机版作答）`,
+        questions,
+        arguments: questions.length ? '' : '（这道题没有内容，请在电脑上作答）',
       }
     }
     case 'plan':
@@ -867,6 +868,13 @@ async function respond(sessionId, key, decision, body) {
     const answers = (body && typeof body.answers === 'object' && body.answers) || {}
     ;(Array.isArray(v.questions) ? v.questions : []).forEach((q, i) => {
       const a = answers[i] !== undefined ? answers[i] : answers[String(i)]
+      const freeText = Array.isArray(q && q.options) && q.options.length === 0
+      if (freeText) {
+        // the form shape Deva reads for a free-text answer
+        if (typeof a === 'string' && a.trim()) form[`q${i}_text`] = a.trim()
+        else if (Array.isArray(a) && typeof a[0] === 'string' && a[0].trim()) form[`q${i}_text`] = a[0].trim()
+        return
+      }
       if (typeof a === 'string' && a.trim()) form[`q${i}`] = a.trim()
       else if (Array.isArray(a)) form[`q${i}`] = a.filter(s => typeof s === 'string' && s.trim()).map(s => s.trim())
     })

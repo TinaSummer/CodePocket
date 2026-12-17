@@ -1,4 +1,4 @@
-<view class="chat-page {{wallpaperClass || wallpaperCustomPath ? 'has-wallpaper' : ''}} {{wallpaperClass === 'night' ? 'dark-wallpaper' : ''}} {{cardMode ? 'card-mode' : ''}} {{wallpaperClass === 'muse' ? 'muse' : ''}}">
+<view class="chat-page {{wallpaperClass || wallpaperCustomPath ? 'has-wallpaper' : ''}} {{cardMode ? 'card-mode' : ''}} {{skinClass}}">
   <!-- Wallpaper background layer -->
   <view class="wallpaper-layer {{wallpaperClass}}"
     style="{{wallpaperCustomPath ? 'background-image:url(' + wallpaperCustomPath + ')' : ''}}">
@@ -7,8 +7,8 @@
   <!-- ── Custom navigation (navigationStyle: custom) ──
        缪斯：居中玩偶 + 会话名 + 状态行（点玩偶弹状态面板）
        其他壁纸：常规返回 + 标题，外观对齐系统栏 -->
-  <view class="chat-nav {{wallpaperClass === 'muse' ? 'muse' : ''}}" style="padding-top: {{statusBarHeight}}px;">
-    <view wx:if="{{wallpaperClass !== 'muse'}}" class="chat-nav-bar" style="height: {{navBarHeight}}px;">
+  <view class="chat-nav {{isMuseSkin ? 'muse' : ''}}" style="padding-top: {{statusBarHeight}}px;">
+    <view wx:if="{{!isMuseSkin}}" class="chat-nav-bar" style="height: {{navBarHeight}}px;">
       <view class="chat-nav-back" hover-class="chat-nav-back-hover" bindtap="onNavBack">
         <view class="chat-nav-back-arrow"></view>
       </view>
@@ -39,7 +39,7 @@
   </view>
 
   <!-- ── 玩偶状态面板 ── -->
-  <view wx:if="{{wallpaperClass === 'muse' && mascotPanelOpen}}" class="muse-mask" bindtap="onCloseMascotPanel" catchtouchmove="onMaskMove">
+  <view wx:if="{{isMuseSkin && mascotPanelOpen}}" class="muse-mask" bindtap="onCloseMascotPanel" catchtouchmove="onMaskMove">
     <view class="muse-panel" catchtap="noop">
       <view class="muse-panel-knob"></view>
       <view class="muse-panel-title">会话状态</view>
@@ -83,7 +83,7 @@
   </view>
 
   <!-- Fixed status bar (link / remote / queue) -->
-  <view wx:if="{{linkDown || remoteControlled || queuedCount > 0}}" class="fixed-status-bar {{wallpaperClass === 'muse' ? 'muse' : ''}}" style="top: {{navTotalHeight}}px;">
+  <view wx:if="{{linkDown || remoteControlled || queuedCount > 0}}" class="fixed-status-bar {{isMuseSkin ? 'muse' : ''}}" style="top: {{navTotalHeight}}px;">
     <view wx:if="{{linkDown}}" class="status-line remote-line">
       <view class="status-dot status-dot-warning"></view>
       <text class="status-text">{{linkDown}}</text>
@@ -99,8 +99,8 @@
   </view>
 
   <scroll-view
-    class="chat-messages {{linkDown || remoteControlled || queuedCount > 0 ? 'has-status-bar' : ''}} {{wallpaperClass === 'muse' ? 'muse' : ''}}"
-    style="{{wallpaperClass === 'muse' ? ('padding-top:' + ((linkDown || remoteControlled || queuedCount > 0) ? statusTop : navTotalHeight) + 'px;') : ((linkDown || remoteControlled || queuedCount > 0) ? 'padding-top:' + statusTop + 'px;' : '')}}"
+    class="chat-messages {{linkDown || remoteControlled || queuedCount > 0 ? 'has-status-bar' : ''}} {{isMuseSkin ? 'muse' : ''}}"
+    style="{{isMuseSkin ? ('padding-top:' + ((linkDown || remoteControlled || queuedCount > 0) ? statusTop : navTotalHeight) + 'px;') : ((linkDown || remoteControlled || queuedCount > 0) ? 'padding-top:' + statusTop + 'px;' : '')}}"
     scroll-y
     scroll-into-view="{{scrollToId}}"
     scroll-top="{{anchorScrollTop}}"
@@ -333,7 +333,19 @@
               <view wx:for="{{block.questions}}" wx:for-item="question" wx:for-index="qIdx" wx:key="qIdx" class="perm-question">
                 <view wx:if="{{question.header}}" class="perm-question-header">{{question.header}}</view>
                 <view class="perm-question-text">{{question.question}}</view>
-                <view class="perm-options">
+                <!-- A question with no options wants typed text (Deva's `q<i>_text`) -->
+                <input
+                  wx:if="{{question.freeText}}"
+                  class="perm-free-input"
+                  placeholder="输入你的回答"
+                  value="{{block.selectedAnswers[qIdx] || ''}}"
+                  bindinput="onFreeTextInput"
+                  data-msg-idx="{{index}}"
+                  data-block-idx="{{blockIdx}}"
+                  data-question-idx="{{qIdx}}"
+                  confirm-type="send"
+                />
+                <view class="perm-options" wx:else>
                   <view
                     wx:for="{{question.options}}" wx:for-item="option" wx:for-index="optIdx" wx:key="optIdx"
                     class="perm-option {{block.selectedAnswers[qIdx] === option.label ? 'selected' : ''}}"

@@ -8,7 +8,7 @@
  * .md / .markdown：用对话页同一个解析器（utils/markdown）渲染标题 / 列表 / 表格 /
  * 代码块 / 行内粗体和 code，看到的是排版而不是 ## 和 ** 符号；其他文本仍是等宽原样。
  */
-const { parseMarkdown } = require('../../utils/markdown')
+const { parseMarkdown, setNight } = require('../../utils/markdown')
 
 const MD_EXT = /^(md|markdown|mdown|mkd)$/i
 
@@ -42,6 +42,8 @@ Page({
     const name = payload.name || ''
     const isMd = MD_EXT.test(extOf(name))
     wx.setNavigationBarTitle({ title: name || '文件预览' })
+    // 这一页永远是白底（不跟缪斯 / 暗夜换肤），内联 code / 表格用浅色版
+    setNight(false)
     this.setData({
       name,
       path: payload.path || '',

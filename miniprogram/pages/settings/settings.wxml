@@ -6,37 +6,37 @@ function formatDate(ts) {
 }
 module.exports.formatDate = formatDate
 </wxs>
-<view class="settings-page {{isMuse ? 'muse' : ''}}">
+<view class="settings-page {{skinClass}}">
   <view class="section-label">连接</view>
   <view class="settings-group">
     <view class="settings-row">
-      <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/link.svg' : '/assets/icons/arrow-right-green.png'}}" mode="aspectFit"/></view>
+      <view class="settings-icon"><image class="si-img" src="{{isNight ? '/assets/icons/muse-light/link.svg' : isMuse ? '/assets/icons/muse/link.svg' : '/assets/icons/arrow-right-green.png'}}" mode="aspectFit"/></view>
       <text class="settings-label">连接状态</text>
       <text class="settings-value {{connected ? 'success' : (linkRelayOnly ? 'warn' : 'muted')}}">{{connected ? '已连接' : (linkRelayOnly ? 'Hub 未连接' : '未连接')}}</text>
     </view>
     <view class="settings-row">
-      <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/computer.svg' : '/assets/icons/computer-blue.png'}}" mode="aspectFit"/></view>
+      <view class="settings-icon"><image class="si-img" src="{{isNight ? '/assets/icons/muse-light/computer.svg' : isMuse ? '/assets/icons/muse/computer.svg' : '/assets/icons/computer-blue.png'}}" mode="aspectFit"/></view>
       <text class="settings-label">已连接 Hub</text>
       <text class="settings-value muted">{{hubAgents}}</text>
     </view>
     <view class="settings-row" bindtap="onShowRelayConfig">
-      <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/info.svg' : '/assets/icons/info-gray.png'}}" mode="aspectFit"/></view>
+      <view class="settings-icon"><image class="si-img" src="{{isNight ? '/assets/icons/muse-light/info.svg' : isMuse ? '/assets/icons/muse/info.svg' : '/assets/icons/info-gray.png'}}" mode="aspectFit"/></view>
       <text class="settings-label">Relay 地址</text>
       <text class="settings-value muted">{{relayUrlDisplay || '默认'}}</text>
       <image class="settings-chevron" src="/assets/icons/chevron-right-light.png" mode="aspectFit"/>
     </view>
     <view class="settings-row" bindtap="onReconnect">
-      <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/refresh.svg' : '/assets/icons/reconnect-purple.png'}}" mode="aspectFit"/></view>
+      <view class="settings-icon"><image class="si-img" src="{{isNight ? '/assets/icons/muse-light/refresh.svg' : isMuse ? '/assets/icons/muse/refresh.svg' : '/assets/icons/reconnect-purple.png'}}" mode="aspectFit"/></view>
       <text class="settings-label">重新配对</text>
       <image class="settings-chevron" src="/assets/icons/chevron-right-light.png" mode="aspectFit"/>
     </view>
     <view class="settings-row" bindtap="onShowGuide">
-      <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/info.svg' : '/assets/icons/info-gray.png'}}" mode="aspectFit"/></view>
+      <view class="settings-icon"><image class="si-img" src="{{isNight ? '/assets/icons/muse-light/info.svg' : isMuse ? '/assets/icons/muse/info.svg' : '/assets/icons/info-gray.png'}}" mode="aspectFit"/></view>
       <text class="settings-label">使用说明 / 配对教程</text>
       <image class="settings-chevron" src="/assets/icons/chevron-right-light.png" mode="aspectFit"/>
     </view>
     <view class="settings-row" bindtap="onShowTroubleshoot" wx:if="{{!connected}}">
-      <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/info.svg' : '/assets/icons/info-gray.png'}}" mode="aspectFit"/></view>
+      <view class="settings-icon"><image class="si-img" src="{{isNight ? '/assets/icons/muse-light/info.svg' : isMuse ? '/assets/icons/muse/info.svg' : '/assets/icons/info-gray.png'}}" mode="aspectFit"/></view>
       <text class="settings-label">连接问题排查</text>
       <image class="settings-chevron" src="/assets/icons/chevron-right-light.png" mode="aspectFit"/>
     </view>
@@ -45,7 +45,7 @@ module.exports.formatDate = formatDate
   <view class="section-label" wx:if="{{isAdmin}}">管理</view>
   <view class="settings-group" wx:if="{{isAdmin}}">
     <view class="settings-row" bindtap="onShowKeyManager">
-      <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/key.svg' : '/assets/icons/info-gray.png'}}" mode="aspectFit"/></view>
+      <view class="settings-icon"><image class="si-img" src="{{isNight ? '/assets/icons/muse-light/key.svg' : isMuse ? '/assets/icons/muse/key.svg' : '/assets/icons/info-gray.png'}}" mode="aspectFit"/></view>
       <text class="settings-label">Key 管理</text>
       <text class="settings-value muted">{{keyList.length || ''}} 个用户</text>
       <image class="settings-chevron" src="/assets/icons/chevron-right-light.png" mode="aspectFit"/>
@@ -56,7 +56,7 @@ module.exports.formatDate = formatDate
   <view class="section-label" wx:if="{{hiddenCount > 0}}">会话</view>
   <view class="settings-group" wx:if="{{hiddenCount > 0}}">
     <view class="settings-row" bindtap="onRestoreHiddenSessions">
-      <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/eye-off.svg' : '/assets/icons/info-gray.png'}}" mode="aspectFit"/></view>
+      <view class="settings-icon"><image class="si-img" src="{{isNight ? '/assets/icons/muse-light/eye-off.svg' : isMuse ? '/assets/icons/muse/eye-off.svg' : '/assets/icons/info-gray.png'}}" mode="aspectFit"/></view>
       <text class="settings-label">已隐藏的会话</text>
       <text class="settings-value muted">{{hiddenCount}} 个 · 点击恢复</text>
       <image class="settings-chevron" src="/assets/icons/chevron-right-light.png" mode="aspectFit"/>
@@ -66,13 +66,13 @@ module.exports.formatDate = formatDate
   <view class="section-label">外观</view>
   <view class="settings-group">
     <view class="settings-row" bindtap="onToggleWallpaperPicker">
-      <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/image.svg' : '/assets/icons/image-warm.svg'}}" mode="aspectFit"/></view>
+      <view class="settings-icon"><image class="si-img" src="{{isNight ? '/assets/icons/muse-light/image.svg' : isMuse ? '/assets/icons/muse/image.svg' : '/assets/icons/image-warm.svg'}}" mode="aspectFit"/></view>
       <text class="settings-label">聊天壁纸</text>
       <text class="settings-value muted">{{wallpaperName || '默认'}}</text>
       <image class="settings-chevron" src="/assets/icons/chevron-right-light.png" mode="aspectFit"/>
     </view>
     <view class="settings-row" bindtap="onToggleCardMode">
-      <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/message.svg' : '/assets/icons/message-square-purple.svg'}}" mode="aspectFit"/></view>
+      <view class="settings-icon"><image class="si-img" src="{{isNight ? '/assets/icons/muse-light/message.svg' : isMuse ? '/assets/icons/muse/message.svg' : '/assets/icons/message-square-purple.svg'}}" mode="aspectFit"/></view>
       <text class="settings-label">消息风格</text>
       <view class="style-toggle">
         <text class="style-option {{!cardMode ? 'active' : ''}}">简洁</text>
@@ -104,13 +104,13 @@ module.exports.formatDate = formatDate
   <view class="section-label">关于</view>
   <view class="settings-group">
     <view class="settings-row" bindlongpress="onShowAdminLogin">
-      <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/version.svg' : '/assets/icons/info-gray.png'}}" mode="aspectFit"/></view>
+      <view class="settings-icon"><image class="si-img" src="{{isNight ? '/assets/icons/muse-light/version.svg' : isMuse ? '/assets/icons/muse/version.svg' : '/assets/icons/info-gray.png'}}" mode="aspectFit"/></view>
       <text class="settings-label">版本</text>
       <text class="settings-value muted">{{version}}</text>
     </view>
     <view class="settings-row contact-row">
       <button class="contact-btn-overlay" open-type="contact"></button>
-      <view class="settings-icon"><image class="si-img" src="{{isMuse ? '/assets/icons/muse/headset.svg' : '/assets/icons/headset-teal.svg'}}" mode="aspectFit"/></view>
+      <view class="settings-icon"><image class="si-img" src="{{isNight ? '/assets/icons/muse-light/headset.svg' : isMuse ? '/assets/icons/muse/headset.svg' : '/assets/icons/headset-teal.svg'}}" mode="aspectFit"/></view>
       <text class="settings-label">联系客服</text>
       <image class="settings-chevron" src="/assets/icons/chevron-right-light.png" mode="aspectFit"/>
     </view>

@@ -52,3 +52,15 @@
   font-weight: 500;
   box-shadow: none;
 }
+
+/* ── 缪斯 · 暗夜：深色玻璃、选中浅灰胶囊黑图标、未选灰图标（参考 Muse 暗夜） ── */
+.glass-tabs.muse.night {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: rgba(28, 28, 30, 0.86);
+  box-shadow: 0 12rpx 36rpx rgba(0, 0, 0, 0.45);
+}
+.glass-tabs.muse.night .glass-tab { color: #98989d; }
+.glass-tabs.muse.night .glass-tab.selected {
+  background: #3a3a3c;
+  color: #f5f5f7;
+}

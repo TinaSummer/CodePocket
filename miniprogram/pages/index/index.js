@@ -53,7 +53,8 @@ Page({
   data: {
     sessions: [],
     hasActive: false,
-    wallpaperClass: '',
+    skinClass: '',   // 'muse' | 'muse night' | ''（theme.skinClass）
+    isMuse: true,
     loading: false,
     hubOffline: false,
     rateLimited: false,   // relay answered pair-error rate_limited
@@ -226,12 +227,13 @@ Page({
   },
 
   onShow() {
-    const tabBar = this.getTabBar && this.getTabBar()
-    if (tabBar) tabBar.setData({ activePage: 'index', muse: require('../../utils/theme').isMuse() })
-    // 缪斯壁纸下列表页也跟着换皮（和 chat 页同一开关，不要求「精致」消息风格）
     const theme = require('../../utils/theme')
-    const cls = theme.wallpaperClass()
-    if (cls !== this.data.wallpaperClass) this.setData({ wallpaperClass: cls })
+    const skin = theme.skinClass()
+    const tabBar = this.getTabBar && this.getTabBar()
+    if (tabBar) tabBar.setData({ activePage: 'index', muse: theme.isMuse(), night: theme.isNight() })
+    // 三页同一套外观：缪斯开 → 'muse'；暗夜壁纸 → 'muse night'；关 → ''
+    if (skin !== this.data.skinClass) this.setData({ skinClass: skin, isMuse: theme.isMuse() })
+    theme.applyNavBar()
     if (!MOCK) {
       // Redirect only when there's genuinely no key (never paired / revoked);
       // a not-yet-ready socket is a normal cold-start state, not a setup need.

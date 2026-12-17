@@ -1,4 +1,4 @@
-<view class="session-page {{wallpaperClass === 'muse' ? 'muse' : ''}}">
+<view class="session-page {{skinClass}}">
   <!-- Relay rate-limited this client: the terminal may well be running -->
   <view wx:if="{{rateLimited}}" class="session-empty">
     <view class="session-empty-icon">
@@ -33,7 +33,7 @@
     <text class="session-empty-hint">请在终端运行以下命令：</text>
     <text class="session-empty-cmd" bindtap="onCopyCmd">codepocket start</text>
     <text class="session-empty-hint" style="margin-top:16rpx">启动后会自动显示会话</text>
-    <text class="session-empty-hint" style="margin-top:8rpx;color:#0064d4;" bindtap="onGoSetup">第一次用？看配对教程 →</text>
+    <text class="session-empty-link" style="margin-top:8rpx;" bindtap="onGoSetup">第一次用？看配对教程 →</text>
     <view class="session-empty-retry" bindtap="onRetryHub">重试</view>
   </view>
 
@@ -71,7 +71,7 @@
 
   <!--缪斯列表：白底分组卡 + 发丝分割线。同一份数据按「进行中 / 最近」各渲一遍，
       行本体抽成 template，两种布局共用，避免两份 markup 漂移-->
-  <block wx:if="{{wallpaperClass === 'muse'}}">
+  <block wx:if="{{isMuse}}">
     <block wx:if="{{sessions.length > 0 && !loading && !hubOffline && !rateLimited && !connectFailed}}">
       <!--编辑态不分「进行中 / 最近」，一张卡装全部-->
       <text wx:if="{{editing}}" class="section-label">全部会话 · 已选 {{selectedIds.length}} 项</text>
@@ -93,7 +93,7 @@
   </block>
 
   <view wx:for="{{sessions}}" wx:key="id"
-    wx:if="{{wallpaperClass !== 'muse' && (!providerFilter || item.provider === providerFilter)}}"
+    wx:if="{{!isMuse && (!providerFilter || item.provider === providerFilter)}}"
     class="session-card {{editing ? 'editable' : ''}} {{item._selected ? 'selected' : ''}}"
     bindtap="{{editing ? 'onToggleSelect' : 'openSession'}}"
     bindlongpress="onLongPress"

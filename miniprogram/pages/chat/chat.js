@@ -249,6 +249,8 @@ Page({
     sendMode: 'queue',
     sendModeLabel: '排队',
     wallpaperClass: '',
+    skinClass: 'muse',     // 'muse' | 'muse night' | ''
+    isMuseSkin: true,      // 缪斯外观开（玩偶头部等）
     wallpaperCustomPath: '',
     cardMode: false,
     phoneModal: { visible: false, actionId: '', tool: '', params: {} },
@@ -491,6 +493,46 @@ Page({
     }
   },
 
+  _applySkin() {
+    const theme = require('../../utils/theme')
+    const wp = theme.readWallpaper()
+    const skin = theme.skinClass(wp)
+    const patch = {}
+    if (skin !== this.data.skinClass) { patch.skinClass = skin; patch.isMuseSkin = skin !== '' }
+    if (wp.type === 'preset') { const c = theme.wallpaperClass(wp); if (c !== this.data.wallpaperClass) patch.wallpaperClass = c }
+    else if (wp.type === 'custom' && wp.path !== this.data.wallpaperCustomPath) patch.wallpaperCustomPath = wp.path
+    if (Object.keys(patch).length) this.setData(patch)
+    theme.applyNavBar()
+  },
+
+  // 自动化自测用：把一组原始消息解析后塞进当前列表（只 setData，不写缓存、不触发保存）
+  _injectTestMessages(raw) {
+    this._injecting = true
+    this._hasMoreMessages = false
+    this._nextBeforeSeq = null
+    const parsed = raw.map((m) => parser.parseMessage(m)).filter(Boolean)
+    // 模拟线上「tool_result 回填」：把带 _result 的 tool_use 标成完成态并展开
+    for (const m of parsed) {
+      for (const b of (m.blocks || [])) {
+        if (b.type !== 'tool-call') continue
+        const r = raw.find((x) => x._forTool === b.toolId)
+        if (!r) continue
+        b.state = 'completed'
+        b.resultDisplay = r._resultText
+        b.isError = !!r._isError
+        b.expanded = true
+        b.resultExpanded = true
+      }
+    }
+    this.setData({ messages: parsed, lastAgentId: '' })
+  },
+
+  // 自动化自测用（/tmp 脚本通过 automator 调），无副作用
+  _probeTheme() {
+    const theme = require('../../utils/theme')
+    return { cardStyle: theme.readCardStyle(), muse: theme.readMuse(), night: theme.isNight(), wp: theme.readWallpaper() }
+  },
+
   onLoad(options) {
     const sessionId = options.sessionId || ''
     this._sessionName = decodeURIComponent(options.name || '对话')
@@ -524,8 +566,9 @@ Page({
     const wp = theme.readWallpaper()
     if (wp.type === 'preset') this.setData({ wallpaperClass: theme.wallpaperClass(wp) })
     else if (wp.type === 'custom') this.setData({ wallpaperCustomPath: wp.path })
+    this._applySkin()
     // 缪斯头部更高：fixed 状态条要下移到玩偶头部之下
-    if (this.data.wallpaperClass === 'muse' && this._museHeaderExtra) {
+    if (this.data.skinClass !== '' && this._museHeaderExtra) {
       const base = this._navBase + this._museHeaderExtra
       this.setData({ navTotalHeight: base, statusTop: base + 28 })
     }
@@ -557,6 +600,8 @@ Page({
     // A drag that ended off-page (incoming call, home swipe) never fires
     // dragend — clear the flag so a stale "dragging" state can't unpin.
     this._userDragging = false
+    // 从设置页换了壁纸/外观回来：根节点与壁纸层跟着换（含状态栏颜色）
+    this._applySkin()
     const relay = require('../../utils/relay')
     // Restore YOLO mode state
     const savedYolo = wx.getStorageSync(`yolo_${this.data.sessionId}`)
@@ -629,6 +674,7 @@ Page({
    * and pair tool_results with their tool-calls.
    */
   async loadMessages() {
+    if (this._injecting) return   // 自测注入中，别被真数据覆盖
     // Skip-if-busy: when the relay pipe is congested, a previous load may
     // still be in-flight (getMessages + getSessionDetail REST round-trips).
     // Piling another request on top just makes congestion worse and triggers
@@ -866,6 +912,7 @@ Page({
   async loadMoreMessages() {
     if (this._loadingMore || this._loadingMessages || !this._hasMoreMessages || !this._nextBeforeSeq) return
     if (Date.now() - (this._lastReloadAt || 0) < 2500) return
+    if (this._injecting) return   // 自测注入中，不拉历史
     this._loadingMore = true
     this.setData({ loadingMore: true })
 
@@ -1855,6 +1902,26 @@ Page({
   },
 
   /**
+   * Typed answer for a question that has no options (Deva's ask_user free text).
+   * Dataset: msgIdx, blockIdx, questionIdx — value from e.detail.value
+   */
+  onFreeTextInput(e) {
+    const { msgIdx, blockIdx, questionIdx } = e.currentTarget.dataset
+    const mi = parseInt(msgIdx, 10)
+    const bi = parseInt(blockIdx, 10)
+    const qi = parseInt(questionIdx, 10)
+    const block = this.data.messages[mi]?.blocks?.[bi]
+    if (!block || block.type !== 'permission') return
+
+    const key = `messages[${mi}].blocks[${bi}].selectedAnswers`
+    const updated = { ...block.selectedAnswers }
+    const text = (e.detail && e.detail.value) || ''
+    if (text) updated[qi] = text
+    else delete updated[qi]   // emptied the box: it counts as unanswered again
+    this.setData({ [key]: updated })
+  },
+
+  /**
    * Submit answers for an AskUserQuestion permission block.
    * Dataset: requestId
    */
@@ -1872,10 +1939,11 @@ Page({
     const requestId = dsRequestId || block.requestId || null
     const relay = require('../../utils/relay')
 
-    // Every question needs an answer — an empty selection used to go out as an
-    // empty message (SSE path) or as an approval without answers (hub path)
-    if ((block.questions || []).some((_, i) => !answers[i])) {
-      wx.showToast({ title: '请先选择答案', icon: 'none' })
+    // Every *required* question needs an answer — an empty selection used to go
+    // out as an empty message (SSE path) or as an approval without answers (hub path).
+    // Deva's ask_user marks optional questions `required: false`; those may stay blank.
+    if ((block.questions || []).some((q, i) => !answers[i] && !(q && q.required === false))) {
+      wx.showToast({ title: '请先填写所有必答题', icon: 'none' })
       return
     }
 
@@ -1891,6 +1959,7 @@ Page({
       for (let i = 0; i < questions.length; i++) {
         const q = questions[i]
         const label = answers[i] || ''
+        if (!label) continue   // an optional question left blank
         if (questions.length === 1) {
           parts.push(label)
         } else {

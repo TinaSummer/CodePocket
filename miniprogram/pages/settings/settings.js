@@ -47,12 +47,15 @@ Page({
     // Sessions 「删除」 only hid on this phone (agents the computer can't delete for)
     hiddenCount: 0,
     isMuse: true,
+    isNight: false,
+    skinClass: 'muse',   // 'muse' | 'muse night' | ''
     phoneModal: { visible: false, actionId: '', tool: '', params: {} },
   },
 
   onShow() {
     const tabBar = this.getTabBar && this.getTabBar()
-    if (tabBar) tabBar.setData({ activePage: 'settings', muse: theme.isMuse() })
+    if (tabBar) tabBar.setData({ activePage: 'settings', muse: theme.isMuse(), night: theme.isNight() })
+    this._applySkin()
     this.setData({ connected: relay.isReady(), linkRelayOnly: relay.linkState() === 'relay', cardMode: theme.readCardStyle() })
     this.setData({ hiddenCount: hiddenSessions.count() })
     this._loadWallpaperName()
@@ -183,13 +186,19 @@ Page({
     })
   },
 
+  _applySkin() {
+    const skin = theme.skinClass()
+    if (skin !== this.data.skinClass) this.setData({ skinClass: skin, isMuse: skin !== '', isNight: skin.indexOf('night') >= 0 })
+    theme.applyNavBar()
+  },
   _loadWallpaperName() {
     const wp = theme.readWallpaper()
     if (wp.type === 'preset') {
-      this.setData({ wallpaperName: theme.presetName(wp.id), selectedWallpaper: wp.id, isMuse: theme.isMuse(wp) })
+      this.setData({ wallpaperName: theme.presetName(wp.id), selectedWallpaper: wp.id })
     } else if (wp.type === 'custom') {
-      this.setData({ wallpaperName: '自定义', selectedWallpaper: '__custom__', isMuse: false })
+      this.setData({ wallpaperName: '自定义', selectedWallpaper: '__custom__' })
     }
+    this._applySkin()
   },
   onReconnect() {
     this.onHideTroubleshoot()
@@ -236,7 +245,11 @@ Page({
     } else {
       wx.setStorageSync('chat_wallpaper', { type: 'preset', id })
     }
-    this.setData({ selectedWallpaper: id, wallpaperName: theme.presetName(id), isMuse: id === theme.MUSE })
+    this.setData({ selectedWallpaper: id, wallpaperName: theme.presetName(id) })
+    theme.setMuse(id === theme.MUSE || id === theme.NIGHT)
+    this._applySkin()
+    const tabBar = this.getTabBar && this.getTabBar()
+    if (tabBar) tabBar.setData({ muse: theme.isMuse(), night: theme.isNight() })
     wx.showToast({ title: '壁纸已更换', icon: 'none' })
   },
 
@@ -265,7 +278,9 @@ Page({
           fs.saveFileSync(tempPath, savedPath)
         }
         wx.setStorageSync('chat_wallpaper', { type: 'custom', path: savedPath })
-        this.setData({ selectedWallpaper: '__custom__', wallpaperName: '自定义', isMuse: false })
+        this.setData({ selectedWallpaper: '__custom__', wallpaperName: '自定义' })
+        theme.setMuse(false)
+        this._applySkin()
         wx.showToast({ title: '壁纸已更换', icon: 'none' })
       },
     })

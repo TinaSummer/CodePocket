@@ -343,6 +343,12 @@ page {
   color: var(--text-3);
 }
 
+.session-empty-link {
+  display: block;
+  font-size: 24rpx;
+  color: #0064d4;
+}
+
 .session-empty-cmd {
   font-size: 24rpx;
   color: var(--primary);
